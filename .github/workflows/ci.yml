@@ -61,4 +61,7 @@ jobs:
           sparse-checkout: |
             /testdata/sealed-batches/header-and-id.json
             /testdata/sealed-batches/sealing.json
+            /testdata/sealed-batches/epochs.json
+            /testdata/sealed-batches/answers.json
+            /testdata/sealed-batches/receipt-refusal-detail.json
       - run: node scripts/check-sealed-create.mjs gateway-fixtures/testdata/sealed-batches

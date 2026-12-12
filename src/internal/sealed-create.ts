@@ -75,7 +75,7 @@ function u64(value: number): Buffer {
   return raw;
 }
 
-function canonical(label: string, ...fields: (string | Buffer)[]): Buffer {
+export function canonical(label: string, ...fields: (string | Buffer)[]): Buffer {
   const pieces: Buffer[] = [Buffer.from("trustedrouter-sealed-v1/batch-" + label + "\0")];
   for (const value of fields) {
     const field = typeof value === "string" ? Buffer.from(value) : value;
