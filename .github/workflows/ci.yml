@@ -38,3 +38,27 @@ jobs:
       - run: npm run build
       - run: npm run check
       - run: npm test
+
+  sealed-create-vectors:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: ".node-version"
+      # Refresh both pins together as described in docs/sealed-create-vectors.md.
+      - uses: actions/checkout@v4
+        with:
+          repository: Lore-Hex/quill-cloud-proxy
+          ref: cb8874bbba31f19d439dd82b0dcddead96d1fed2
+          persist-credentials: false
+          path: gateway-fixtures
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /testdata/sealed-batches/header-and-id.json
+            /testdata/sealed-batches/sealing.json
+      - run: node scripts/check-sealed-create.mjs gateway-fixtures/testdata/sealed-batches
