@@ -198,8 +198,8 @@ test("refuses a long iterable at the first extra item", () => {
   assert.throws(() => single.encode(enc, items()), /Wrong sealed request count/);
 });
 
-test("refuses one byte over 32 MiB with an exact fit count", () => {
-  const max = 32 * 1024 * 1024;
+test("refuses one byte over 10 MiB with an exact fit count", () => {
+  const max = 10 * 1024 * 1024;
   const pair = (model) => createFrame({ ...base, model, count: 2 });
   const remaining = max - pair("a").encode(enc, [item, item]).body.length;
   const model = "a".repeat(1 + remaining % 4);
@@ -207,7 +207,18 @@ test("refuses one byte over 32 MiB with an exact fit count", () => {
   const large = Buffer.alloc(item.length + Math.floor(remaining / 4) * 3);
   assert.equal(pair(model).encode(enc, [item, large]).body.length, max);
   assert.throws(() => pair(model + "b").encode(enc, [item, large]),
-    { message: "Create exceeds 32 MiB after 1 request" });
+    { name: "RangeError", message: "Create exceeds 10 MiB after 1 request" });
+  // Pool framing pushes the same exact-fit payload over 10 MiB on the 2nd request.
+  assert.throws(() => createFrame({ ...base, model, count: 2, pool: terms }).encode(enc, [item, large]),
+    { name: "RangeError", message: "Create exceeds 10 MiB after 1 request" });
+  // A single request one byte over 10 MiB reports 0 requests fitting.
+  const overSingle = Buffer.alloc(large.length + 21);
+  assert.throws(() => createFrame({ ...base, model, count: 1 }).encode(enc, [overSingle]),
+    { name: "RangeError", message: "Create exceeds 10 MiB after 0 requests" });
+  // Multi-request fit count (2 of 3 fit under 10 MiB).
+  const medium = Buffer.alloc(3 * 1024 * 1024);
+  assert.throws(() => createFrame({ ...base, count: 3 }).encode(enc, [medium, medium, medium]),
+    { name: "RangeError", message: "Create exceeds 10 MiB after 2 requests" });
 });
 
 test("the package keeps the create encoder internal", async () => {

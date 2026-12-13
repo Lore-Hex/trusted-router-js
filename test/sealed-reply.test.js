@@ -179,6 +179,8 @@ refuses("wrong code for a refusal",
   () => check(409, json({ error: { code: "sealing_key_unknown", refusal } })), invalid);
 refuses("unsigned error without a code", () => check(400, json({ error: {} })), invalid);
 refuses("wrong seal epoch", () => withSeal({ epoch: "0".repeat(32) }), invalid);
+refuses("wrong seal epoch on 202",
+  () => check(202, json({ ...receiptBody, status: "validating", seal: { ...seal, epoch: "0".repeat(32) } })), invalid);
 refuses("wrong refusal epoch", () => check(409, refusalBody({ ...refusal, epoch: "0".repeat(32) })), invalid);
 refuses("unknown reason", () => check(409, refusalBody({ ...refusal, reason: "other" })), invalid);
 refuses("extra seal field", () => withSeal({ added: true }), malformed);
