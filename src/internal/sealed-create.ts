@@ -6,7 +6,7 @@ import { types } from "node:util";
 import { isRecord, ownProperty } from "./records.js";
 
 const maxRequests = 50_000;
-const maxBody = 32 * 1024 * 1024;
+const maxBody = 10 * 1024 * 1024;
 const invalid = "Invalid sealed create";
 
 type Pool = {
@@ -119,7 +119,7 @@ function body(prefix: string, count: number, ciphertexts: Iterable<Uint8Array>):
     // Count the comma, quotes and padding before allocating the base64 text.
     used += (index === 0 ? 2 : 3) + 4 * Math.ceil(size / 3);
     if (used > maxBody) {
-      throw new RangeError("Create exceeds 32 MiB after " + index + (index === 1 ? " request" : " requests"));
+      throw new RangeError("Create exceeds 10 MiB after " + index + (index === 1 ? " request" : " requests"));
     }
     const encoded = bytes(value, size).toString("base64");
     pieces.push(index === 0 ? '"' : ',"', encoded, '"');
