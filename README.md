@@ -685,10 +685,10 @@ behind and sends no batch. Without the three packages it refuses at step 4
 (`sigstore_missing`), before anything is fetched. At step 6 `no_preferred_epoch`
 means that the gateway offers no key to seal to just now, so try again later.
 Google's key set and the lists are fetched on connections of their own, which take
-no proxy and no certificate authority from the environment. `@sigstore/tuf` updates the Sigstore root from
-`tuf-repo-cdn.sigstore.dev`, at the first check and then at the first one after 12
-hours, or after 10 minutes when an update failed. Until one succeeds, the root that
-ships with that package is used.
+no proxy and no certificate authority from the environment. `@sigstore/tuf` updates
+the Sigstore root from `tuf-repo-cdn.sigstore.dev`, at the first check and then at the
+first one after 12 hours, or after 10 minutes when an update failed. Until one
+succeeds, the root that ships with that package is used.
 
 The first version has these limits:
 

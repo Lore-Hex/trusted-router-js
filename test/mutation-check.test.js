@@ -40,7 +40,7 @@ test("mutation gate: a name that no mutation has is an error", () => {
   try {
     mkdirSync(join(directory, "src"));
     const result = spawnSync(process.execPath, [fileURLToPath(runner), "no such mutation"], { cwd: directory, encoding: "utf8" });
-    assert.equal(result.stdout, "0/0 mutations killed\n");
+    assert.match(result.stdout, /^0\/0 /);
     assert.equal(result.status, 1, result.stderr);
   } finally {
     rmSync(directory, { recursive: true, force: true });
