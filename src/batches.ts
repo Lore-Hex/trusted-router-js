@@ -285,7 +285,8 @@ const isRootPrototype = (prototype: unknown): boolean => isRecord(prototype) && 
  */
 function termsOf(pool: BatchPool | null | undefined): Record<string, unknown> | null {
   if (pool == null) return null;
-  const prototype: unknown = isRecord(pool) ? Object.getPrototypeOf(pool) : undefined;
+  const isObject = Object.prototype.toString.call(pool) === "[object Object]"; // no array, `arguments` or module
+  const prototype: unknown = isObject ? Object.getPrototypeOf(pool) : undefined;
   if (prototype !== null && !isRootPrototype(prototype)) {
     throw new TypeError("pool has to be a plain object with the terms of a Pool order");
   }
@@ -560,9 +561,10 @@ export class Batches {
   }
 
   /**
-   * Make an unsealed batch: no job file and no seal. Gives the batch object. A `pool`
-   * that is no plain object ends the call with a `TypeError` before anything is sent.
-   * The terms in a plain one go to the gateway as you give them, for it to judge.
+   * Make an unsealed batch: no job file and no seal. Gives the batch object. The
+   * terms in a `pool` go to the gateway as you give them, for it to judge. Without
+   * one, or with `null`, the batch is no Pool order. Anything else that is no plain
+   * object ends the call with a `TypeError` before anything is sent.
    */
   async createUnsealed({ endpoint, model, requests, pool }: UnsealedBatch): Promise<Record<string, unknown>> {
     const terms = termsOf(pool);
