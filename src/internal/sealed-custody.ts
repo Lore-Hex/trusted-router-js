@@ -5,7 +5,7 @@
 // The Sigstore packages are optional peer dependencies. They are loaded when a
 // sealed create needs them and at no other time.
 import { Buffer } from "node:buffer";
-import { X509Certificate } from "node:crypto";
+import { createHash, X509Certificate } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -121,8 +121,18 @@ function only(value: Json, names: readonly string[]): boolean {
   return Object.keys(value).every((name) => names.includes(name));
 }
 
-/** The bundle in the one form that is taken, and the log time that its signed promise covers. */
-function readBundle(raw: Buffer): { document: Json; entry: Json; logTime: number } {
+interface Bundle {
+  document: Json;
+  signature: Json;
+  /** What the bundle says of the list's digest, or null when it says nothing. */
+  digest: unknown;
+  entry: Json;
+  /** The log time that the log's signed promise covers. */
+  logTime: number;
+}
+
+/** The bundle in the one form that is taken. */
+function readBundle(raw: Buffer): Bundle {
   const document = strictObject(raw, MAX_CUSTODY_BUNDLE_BYTES, 4, "invalid_custody_bundle", "the custody bundle");
   const { mediaType, verificationMaterial: material, messageSignature: signature } = document;
   if (Object.keys(document).length !== 3 || mediaType !== bundleMedia || !isRecord(signature) || !isRecord(material)
@@ -130,9 +140,9 @@ function readBundle(raw: Buffer): { document: Json; entry: Json; logTime: number
       || !isRecord(memberOf(material, "certificate"))) {
     throw badBundle("expected a v0.3 certificate bundle");
   }
-  const digest = memberOf(signature, "messageDigest");
+  const digest = memberOf(signature, "messageDigest") ?? null;
   if (!only(signature, ["messageDigest", "signature"])
-      || (digest !== undefined && memberOf(digest, "algorithm") !== "SHA2_256")) {
+      || (digest !== null && memberOf(digest, "algorithm") !== "SHA2_256")) {
     throw badBundle("expected a SHA-256 message signature");
   }
   const entries = memberOf(material, "tlogEntries");
@@ -145,7 +155,22 @@ function readBundle(raw: Buffer): { document: Json; entry: Json; logTime: number
       || BigInt(at) > maxSafe) {
     throw badBundle("missing signed log time");
   }
-  return { document, entry, logTime: Number(at) };
+  return { document, signature, digest, entry, logTime: Number(at) };
+}
+
+/**
+ * A copy of the bundle that names the digest of the list itself. Nothing signs
+ * that member. A bundle may leave it out, as the Python client takes it, but the
+ * package needs it: it compares it with the log entry's. One that is given must
+ * be the list's own.
+ */
+function withDigest({ document, signature, digest }: Bundle, raw: Buffer): Json {
+  const own = createHash("sha256").update(raw).digest();
+  if (digest !== null && !Buffer.from(String(memberOf(digest, "digest")), "base64").equals(own)) {
+    throw new Error("the bundle names another digest");
+  }
+  const messageDigest = { algorithm: "SHA2_256", digest: own.toString("base64") };
+  return { ...document, messageSignature: { ...signature, messageDigest } };
 }
 
 /** The certificate that the log entry records is the one that the bundle gives. */
@@ -178,10 +203,11 @@ function verifyPair({ bundleFromJSON, toSignedEntity }: Sigstore, { verifier }: 
   if (raw.length === 0 || raw.length > MAX_CUSTODY_LIST_BYTES) {
     throw refuse(4, "invalid_custody_list", "the list must fit in 16 KiB");
   }
-  const { document, entry, logTime } = readBundle(bundle);
+  const read = readBundle(bundle);
+  const { document, entry, logTime } = read;
   let verified: boolean;
   try {
-    const parsed = bundleFromJSON(document);
+    const parsed = bundleFromJSON(withDigest(read, raw));
     const identity = memberOf(verifier.verify(toSignedEntity(parsed, raw)), "identity");
     // The package matches a name as a pattern, so the names are compared here.
     // The log time is the one of the entry that it verified, promise included.

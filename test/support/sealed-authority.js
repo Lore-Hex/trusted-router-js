@@ -126,14 +126,15 @@ export class Authority {
   /** The bundle of a list's exact bytes, as a value to change and spell out. */
   bundle(raw, options = {}) {
     const { at = NOW, signedAt = at, identity = SIGNER, issuer = ISSUER, brokenTimestamp = false,
-      withTimestamp = true, brokenSignature = false, recorded = null } = options;
+      withTimestamp = true, brokenSignature = false, recorded = null, logged = raw } = options;
     const { key, cert } = this.signer({ at: signedAt, identity, issuer, brokenTimestamp, withTimestamp });
-    this.made.set(b64(cert), { identity, issuer });
-    const signature = b64(signed(key, brokenSignature ? bytes(raw, "x") : raw));
+    const covered = brokenSignature ? bytes(raw, "x") : raw;
+    this.made.set(b64(cert), { identity, issuer, covered });
+    const signature = b64(signed(key, covered));
     const body = wire({
       kind: "hashedrekord", apiVersion: "0.0.1", spec: {
         signature: { content: signature, publicKey: { content: b64(pem("CERTIFICATE", recorded ?? cert)) } },
-        data: { hash: { algorithm: "sha256", value: sha(raw).toString("hex") } },
+        data: { hash: { algorithm: "sha256", value: sha(logged).toString("hex") } },
       },
     });
     const logId = sha(spki(this.log));
@@ -185,15 +186,19 @@ export const verifierOf = (trustedRoot) => installed.sigstore.verifierFor(instal
 /**
  * A stand-in for the packages, for the rules around a signature, which must be
  * tested where the packages are not installed too. A bundle verifies when one of
- * the authorities that the root names made it for these bytes.
+ * the authorities that the root names made it for these bytes. As the package, it
+ * reads no bundle that leaves out the digest.
  */
 export const standIn = {
-  bundleFromJSON: (bundle) => bundle,
+  bundleFromJSON(bundle) {
+    if (!bundle.messageSignature.messageDigest?.digest) throw new Error("invalid bundle");
+    return bundle;
+  },
   toSignedEntity: (bundle, raw) => ({ bundle, raw }),
   verifierFor: (...authorities) => ({
     verify({ bundle, raw }) {
       const made = authorities.map(({ made }) => made.get(bundle.verificationMaterial.certificate.rawBytes)).find(Boolean);
-      if (!made || bundle.messageSignature.messageDigest.digest !== b64(sha(raw))) throw new Error("it does not verify");
+      if (!made?.covered.equals(raw)) throw new Error("it does not verify");
       return { identity: { subjectAlternativeName: made.identity, extensions: { issuer: made.issuer } } };
     },
   }),

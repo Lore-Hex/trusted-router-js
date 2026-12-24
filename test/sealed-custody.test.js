@@ -32,6 +32,12 @@ const refusal = (step, reason, text = /^/) => (error) => {
   return true;
 };
 const refused = (step, reason, run, text) => assert.throws(run, refusal(step, reason, text));
+// The digest beside the signature is a hint: a bundle may leave it out.
+const noDigest = (bundle) => { delete bundle.messageSignature.messageDigest; };
+const nullDigest = (bundle) => { bundle.messageSignature.messageDigest = null; };
+const digestFor = (raw) => (bundle) => {
+  bundle.messageSignature.messageDigest.digest = createHash("sha256").update(raw).digest("base64");
+};
 
 test("the signer, its issuer and the two hosts are compiled in", () => {
   const { policy } = vectors("sealing-document.json");
@@ -50,7 +56,8 @@ const formCases = [
   ["with a signature that is a list", (bundle) => { bundle.messageSignature = []; }],
   ["with another member in its signature", (bundle) => { bundle.messageSignature.note = 1; }],
   ["with another digest", (bundle) => { bundle.messageSignature.messageDigest.algorithm = "SHA2_512"; }],
-  ["with a digest that is null", (bundle) => { bundle.messageSignature.messageDigest = null; }],
+  ["with a digest of no algorithm", (bundle) => { delete bundle.messageSignature.messageDigest.algorithm; }],
+  ["with a digest that is text", (bundle) => { bundle.messageSignature.messageDigest = "x"; }],
   ["without material", (bundle) => { bundle.verificationMaterial = null; }],
   ["with a public key", (bundle) => { bundle.verificationMaterial.publicKey = {}; }],
   ["without its certificate", (bundle) => { delete bundle.verificationMaterial.certificate; }],
@@ -90,7 +97,7 @@ test("a list of no bytes, or of over 16 KiB, is refused before its signature", (
 // --- the signature, by the packages ---
 
 test("a signed list verifies, and its exact bytes are the evidence", needsSigstore, () => {
-  for (const edit of [undefined, (_, entry) => { entry.integratedTime = NOW; },
+  for (const edit of [undefined, noDigest, nullDigest, (_, entry) => { entry.integratedTime = NOW; },
     (bundle) => { bundle.verificationMaterial.timestampVerificationData = {}; }]) {
     const pair = pairOf(list, {}, edit);
     const key = check(packages(), [null, pair]);
@@ -100,6 +107,7 @@ test("a signed list verifies, and its exact bytes are the evidence", needsSigsto
 });
 
 const other = new Authority();
+const otherBytes = Buffer.concat([list, Buffer.from(" ")]);
 const flip = (text) => (text[5] === "A" ? "B" : "A").padStart(6, text.slice(0, 5)) + text.slice(6);
 const signatureCases = [
   ["over other bytes", { brokenSignature: true }],
@@ -120,9 +128,12 @@ const signatureCases = [
   ["with a changed checkpoint", {}, (_, { inclusionProof: { checkpoint } }) => {
     checkpoint.envelope = checkpoint.envelope.replace("\n1\n", "\n2\n");
   }],
-  ["with another digest", {}, (bundle) => { bundle.messageSignature.messageDigest.digest = "AAAA"; }],
-  // The Python client takes this one. The package that reads a bundle here needs the digest.
-  ["without a digest", {}, (bundle) => { delete bundle.messageSignature.messageDigest; }],
+  ["with the digest of other bytes", {}, digestFor(otherBytes)],
+  ["with an empty digest", {}, (bundle) => { bundle.messageSignature.messageDigest.digest = ""; }],
+  ["with a digest that has no value", {}, (bundle) => { delete bundle.messageSignature.messageDigest.digest; }],
+  ["whose digest and log entry are of other bytes", { logged: otherBytes }, digestFor(otherBytes)],
+  ["without a digest, over other bytes", { brokenSignature: true }, noDigest],
+  ["without a digest, whose log entry is of other bytes", { logged: otherBytes }, noDigest],
 ];
 for (const [name, options, edit, by] of signatureCases) {
   test(`a bundle ${name} does not verify`, needsSigstore, () => {
@@ -139,11 +150,14 @@ test("a bundle verifies for its own list only, and a root needs both logs", need
       () => check(new CustodyVerifier(installed.sigstore, verifier, false), [pairOf(list), null]));
   }
 });
-test("the package alone does not compare the log entry's certificate", needsSigstore, () => {
+test("the package alone does not compare the log entry's certificate, nor the digest with the list's", needsSigstore, () => {
   const { sigstore } = installed;
-  const bundle = sigstore.bundleFromJSON(authority.bundle(list, { recorded: authority.root }));
-  assert.equal(verifierOf(authority.trustedRoot()).verify(sigstore.toSignedEntity(bundle, list)).identity
-    .subjectAlternativeName, SIGNER);
+  for (const [options, edit] of [[{ recorded: authority.root }, () => {}], [{ logged: otherBytes }, digestFor(otherBytes)]]) {
+    const bundle = authority.bundle(list, options);
+    edit(bundle);
+    const entity = sigstore.toSignedEntity(sigstore.bundleFromJSON(bundle), list);
+    assert.equal(verifierOf(authority.trustedRoot()).verify(entity).identity.subjectAlternativeName, SIGNER);
+  }
 });
 
 for (const vector of taken("sealing-document.json", "cases")) {
@@ -202,6 +216,36 @@ test("the newest list that passes is used, whichever host has it", () => {
     assert.deepEqual([evidence.custodyList, freshness.lists.length], [newer.raw, 1]);
   }
 });
+for (const [name, options, verifier] of [["the packages", needsSigstore, packages], ["a stand-in for them", {}, simple]]) {
+  test(`the newest list is used though a bundle leaves out its digest, with ${name}`, options, () => {
+    for (const leaveOut of [noDigest, nullDigest]) {
+      for (const [older, newer] of [
+        [pairOf(list), pairOf(listAt(100), {}, leaveOut)], [pairOf(list, {}, leaveOut), pairOf(listAt(100))],
+        [pairOf(list, {}, leaveOut), pairOf(listAt(100), {}, leaveOut)],
+      ]) {
+        for (const pairs of [[older, newer], [newer, older]]) {
+          const { evidence, freshness } = check(verifier(), pairs);
+          // The evidence is the bundle as the host gave it.
+          assert.deepEqual([evidence.custodyList, evidence.custodyBundle], [newer.raw, newer.bundle]);
+          assert.equal(freshness.lists.length, 2);
+        }
+      }
+      // The older list still has the image. The newer one decides.
+      const removed = pairOf(listAt(100, (value) => { value.image_digests = [digestOf("another image")]; }), {}, leaveOut);
+      for (const pairs of [[pairOf(list), removed], [removed, pairOf(list)]]) {
+        refused(5, "image_digest_not_in_custody_list", () => check(verifier(), pairs));
+      }
+    }
+  });
+  test(`a list whose bundle names another digest is passed over, with ${name}`, options, () => {
+    const [older, newer] = [pairOf(list), pairOf(listAt(100), {}, digestFor(list))];
+    for (const pairs of [[older, newer], [newer, older]]) {
+      const { evidence, freshness } = check(verifier(), pairs);
+      assert.deepEqual([evidence.custodyList, freshness.lists.length], [list, 1]);
+    }
+    refused(4, "custody_signature_invalid", () => check(verifier(), [newer, null]));
+  });
+}
 test("two lists of one time that differ are refused, whatever comes with them", () => {
   const pairs = [pairOf(list), pairOf(Buffer.concat([list, Buffer.from(" ")]))];
   // The document names the first one's bytes, so both must be newer to stand.
