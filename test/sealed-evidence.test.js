@@ -197,7 +197,7 @@ for (const [name, run] of [
   ["over 16 KiB", () => parseCustodyList(Buffer.concat([holder.list(), Buffer.alloc(16 * 1024, 32)]))],
   ["with another member", list((v) => { v.note = 1; })],
   ["without a member", list((v) => { delete v.plane; })],
-  ["of another schema", list((v) => { v.schema = "tr.stage-d-accepted/1"; })],
+  ["of another schema", list((v) => { v.schema = "tr.custody-accepted/2"; })],
   ["of another plane", list((v) => { v.plane = "aws"; })],
   ["with a time as text", list((v) => { v.issued_at = String(v.issued_at); })],
   ["that ends when it starts", list((v) => { v.expires_at = v.issued_at; })],

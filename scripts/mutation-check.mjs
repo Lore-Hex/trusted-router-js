@@ -1,10 +1,13 @@
 // Run after npm run build. Each mutation is restored even when its check throws.
 // These are runtime regression checks: esbuild permits the old unsafe TS assertions.
+// With arguments, only the mutations whose names hold one of them are run.
 import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { resolve } from "node:path";
+import { createRequire } from "node:module";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { buildSync } from "esbuild";
+import { sealedMutations } from "./sealed-mutations.mjs";
 
 const cases = [];
 function mutation(name, file, before, after, test, pattern = "Boundary audit") {
@@ -98,6 +101,24 @@ mutation("telemetry cause record", "internal/telemetry.ts", 'isRecord(current) ?
 mutation("telemetry classifier records", "internal/telemetry.ts", 'isRecord(item) && typeof item.', 'item && typeof item.', "telemetry-record");
 mutation("telemetry timeout record", "internal/telemetry.ts", '(isRecord(error) ? error.name : undefined)', '(error as { name?: unknown } | null | undefined)?.name', "telemetry-record");
 
+// The checks of sealed batches have a table of their own. Some of its rows need
+// the optional Sigstore packages, found where their tests find them.
+const notRun = [];
+function sigstoreIsHere() {
+  const { SIGSTORE_PACKAGES: folder } = process.env;
+  try {
+    createRequire(folder ? join(folder, "resolve.js") : import.meta.url).resolve("@sigstore/verify");
+    return true;
+  } catch {
+    return false;
+  }
+}
+const withSigstore = sigstoreIsHere();
+for (const { name, file, before, after, test, pattern, needs } of sealedMutations) {
+  if (needs === "sigstore" && !withSigstore) notRun.push(name);
+  else mutation(name, file, before, after, test, pattern);
+}
+
 function compile(file) {
   buildSync({ entryPoints: [file], outfile: file.replace(/^src\//, "dist/").replace(/\.ts$/, ".js"), format: "esm", platform: "node", target: "node20", logLevel: "silent" });
 }
@@ -126,15 +147,16 @@ export function checkSourceMutation(c) {
   }
 }
 
-function main() {
-  const report = cases.map(checkSourceMutation);
+function main(only) {
+  const chosen = (name) => only.length === 0 || only.some((text) => name.includes(text));
+  const report = cases.filter(({ name }) => chosen(name)).map(checkSourceMutation);
   const mutantDir = mkdtempSync("src/mutation-");
   const mutantFile = `${mutantDir}/lint.ts`;
   try {
     for (const [name, source, rule] of [
       ["lint prototype literal", 'export function regression(key: string) { return ({ linux: "linux" })[key as "linux"]; }\n', "no-restricted-syntax"],
       ["lint JSON.parse assertion", 'interface SomeType { value: string }\nexport function regression(text: string) { return JSON.parse(text) as SomeType; }\n', "boundaries/no-assert-any"],
-    ]) {
+    ].filter(([name]) => chosen(name))) {
       try {
         writeFileSync(mutantFile, source);
         const run = spawnSync("npm", ["run", "lint"], { encoding: "utf8" });
@@ -144,8 +166,9 @@ function main() {
       } finally { rmSync(mutantFile, { force: true }); }
     }
   } finally { rmSync(mutantDir, { recursive: true, force: true }); }
+  for (const name of notRun.filter(chosen)) console.log(`NOT RUN, the @sigstore packages are not here: ${name}`);
   console.log(`${report.filter((r) => r.killed).length}/${report.length} mutations killed`);
   if (report.some((r) => !r.killed)) process.exitCode = 1;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) main();
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) main(process.argv.slice(2));
