@@ -802,13 +802,14 @@ For now the gateway takes these terms. The library sends them as you give them:
   closed can still run and be charged.
 - `min_privacy` is `"confidential"`, or left out.
 
-A `pool` that is no plain object ends `create` with a `TypeError`, and one without a
-valid form (no `max_price`, an unknown term or an empty value, say) with
-`SealedFormatError`, both before anything is sealed or sent. A `pool` of `null` is the
-same as none, and the batch is then no Pool order. A term that
-the gateway does not take ends it with `SealedCreateError`, whose `param` names it
-(`pool.on_deadline`, say). The terms are part of what was sealed: to change one, create
-a new batch with a new job file.
+A `pool` that is no plain object ends `create`, and `createUnsealed` too, with a
+`TypeError` before anything is sealed or sent. A `pool` of `null` is the same as none,
+and the batch is then no Pool order. A plain object without a valid form (no
+`max_price`, an unknown term or an empty value, say) ends `create` with
+`SealedFormatError`, also before that; `createUnsealed` sends its terms as you give them,
+for the gateway to judge. A term that the gateway does not take ends `create` with
+`SealedCreateError`, whose `param` names it (`pool.on_deadline`, say). The terms are part
+of what was sealed: to change one, create a new batch with a new job file.
 
 When the error's `reason` is `sealed_pool_unavailable` and its `param` is `pool`, the
 gateway instance that answered takes no sealed Pool orders from your account now. If the

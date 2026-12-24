@@ -275,15 +275,18 @@ function folderNow(): CalledPath["from"] {
   }
 }
 
+/** The prototype that `{}` has, in this realm or another. Every such one has this method of its own. */
+const isRootPrototype = (prototype: unknown): boolean => isRecord(prototype) && Object.hasOwn(prototype, "isPrototypeOf");
+
 /**
  * The caller's own copy of the terms, or null for none. Only a plain object is
- * taken, as `JSON.parse` gives it: a copy would lose a term that a class or a
- * prototype holds, and what is no object at all would be left out without a word.
+ * taken, as `JSON.parse` gives it: a copy would lose a term that the object
+ * inherits, and what is no object at all would be left out without a word.
  */
 function termsOf(pool: BatchPool | null | undefined): Record<string, unknown> | null {
   if (pool == null) return null;
-  const prototype: unknown = typeof pool === "object" ? Object.getPrototypeOf(pool) : undefined;
-  if (prototype !== null && !(isRecord(prototype) && Object.getPrototypeOf(prototype) === null)) {
+  const prototype: unknown = isRecord(pool) ? Object.getPrototypeOf(pool) : undefined;
+  if (prototype !== null && !isRootPrototype(prototype)) {
     throw new TypeError("pool has to be a plain object with the terms of a Pool order");
   }
   return { ...pool };
@@ -556,7 +559,11 @@ export class Batches {
     return new SealedBatchJob(this.#client, place.given, engine.openJob(place), resultKey);
   }
 
-  /** Make an unsealed batch: no job file and no seal. Gives the batch object. */
+  /**
+   * Make an unsealed batch: no job file and no seal. Gives the batch object. A `pool`
+   * that is no plain object ends the call with a `TypeError` before anything is sent.
+   * The terms in a plain one go to the gateway as you give them, for it to judge.
+   */
   async createUnsealed({ endpoint, model, requests, pool }: UnsealedBatch): Promise<Record<string, unknown>> {
     const terms = termsOf(pool);
     const body = { endpoint, model, ...(terms && { pool: terms }), requests: [...requests] };

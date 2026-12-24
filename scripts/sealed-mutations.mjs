@@ -555,10 +555,11 @@ const facade = "batches.ts";
 const plainPool = "a pool that is no plain object is refused, sealed or not, and nothing is sent or written";
 const callsPool = "the terms are those of the call, from any plain object";
 group(facade, "sealed-pool", [
-  ["a pool that is no plain object", plainPool, "prototype !== null && !(isRecord(prototype) && Object.getPrototypeOf(prototype) === null)"],
+  ["a pool that is no plain object", plainPool, "prototype !== null && !isRootPrototype(prototype)"],
   ["a pool that is left out", plainPool, "if (pool == null) return null;", "if (!pool) return null;"],
-  ["a pool that a class holds", plainPool, "isRecord(prototype) && Object.getPrototypeOf(prototype) === null", "isRecord(prototype)"],
-  ["a pool of another realm", callsPool, "Object.getPrototypeOf(prototype) === null", "prototype === Object.prototype"],
+  ["a pool that inherits a term", plainPool, 'isRecord(prototype) && Object.hasOwn(prototype, "isPrototypeOf")', "isRecord(prototype) && Object.getPrototypeOf(prototype) === null"],
+  ["a pool that is an array without a prototype", plainPool, "isRecord(pool) ? Object.getPrototypeOf(pool)", 'typeof pool === "object" ? Object.getPrototypeOf(pool)'],
+  ["a pool of another realm", callsPool, 'Object.hasOwn(prototype, "isPrototypeOf")', "prototype === Object.prototype"],
   ["a pool without a prototype", callsPool, "prototype !== null && ", ""],
   ["the call's own copy of the terms", callsPool, "return { ...pool };", "return pool;"],
 ]);

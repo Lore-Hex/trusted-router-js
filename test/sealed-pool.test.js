@@ -291,8 +291,12 @@ test("a pool that is no plain object is refused, sealed or not, and nothing is s
     finish_within = "4h";
     get on_deadline() { return "cancel"; }
   }
+  class Rootless extends null {}
+  const { on_deadline, ...others } = pool;
+  const inherited = Object.assign(Object.create(Object.assign(Object.create(null), { on_deadline })), others);
   for (const given of ["", "85%", false, true, 0, NaN, 0n, Symbol("terms"), () => pool, Object.assign(() => {}, pool),
-    [pool], Object.assign([], pool), new Terms(), Object.create(pool), new Map(Object.entries(pool))]) {
+    [pool], Object.assign([], pool), Object.setPrototypeOf(Object.assign([], pool), null), new Terms(),
+    Object.create(pool), inherited, Object.assign(Object.create(Rootless.prototype), pool), new Map(Object.entries(pool))]) {
     await assert.rejects(create({ ...order, pool: given }), /^TypeError: pool has to be a plain object/);
     await assert.rejects(client.batches.createUnsealed({ endpoint: "/v1/chat/completions", model: "professional", pool: given,
       requests: [] }), /^TypeError: pool has to be a plain object/);
