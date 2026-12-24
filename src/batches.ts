@@ -485,10 +485,10 @@ export class Batches {
     let place;
     let created;
     if (endpoint != null && model != null && requests != null) {
-      place = engine.newPlace(jobFile);
+      const [made, old] = engine.newPlaces(jobFile, replaced);
+      place = made;
       created = await engine.create(call, place, {
-        endpoint, model, requests, pool: pool ? { ...pool } : null, keepCustomIds: keepCustomIds ?? true,
-        replaces: replaced === null ? null : engine.oldPlace(replaced),
+        endpoint, model, requests, pool: pool ? { ...pool } : null, keepCustomIds: keepCustomIds ?? true, replaces: old,
       });
     } else if (endpoint != null || model != null || requests != null) {
       throw new TypeError("a new sealed batch needs endpoint, model and requests; to send a stored body again, pass "

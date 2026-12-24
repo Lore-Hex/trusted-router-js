@@ -136,8 +136,16 @@ function pathsOf({ file, from }: CalledPath): [given: string, whole: string] {
   return [given, wholePath(given, from)];
 }
 
-/** Where a new job goes. A folder that is not there is the file system's own error. */
-export const newPlace = (called: CalledPath): JobPlace => placeOf(...pathsOf(called));
+/**
+ * Where a new job goes, and where the one is that it replaces. Both paths are made
+ * whole before the first look at a folder. If the new job's folder is not there,
+ * that is the file system's own error.
+ */
+export function newPlaces(called: CalledPath, replaced: CalledPath | null): [JobPlace, JobPlace | null] {
+  const [paths, old] = [pathsOf(called), replaced && pathsOf(replaced)];
+  return [placeOf(...paths), old && placeOfJob(...old)];
+}
+
 /** Where a job is that should be there. */
 export const oldPlace = (called: CalledPath): JobPlace => placeOfJob(...pathsOf(called));
 

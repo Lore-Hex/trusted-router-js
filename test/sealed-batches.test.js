@@ -484,6 +484,7 @@ test("a relative path has the system's error when the folder of the call is gone
     for (const call of [
       () => create({ jobFile: "new.json" }), () => client.batches.create({ jobFile: "old.json" }), () => client.batches.open("old.json"),
       () => create({ jobFile: join(later, "new.json"), replaces: "old.json" }),
+      () => create({ jobFile: join(later, "none", "new.json"), replaces: "old.json" }), // before the look at a folder that is not there
     ]) await assert.rejects(called(call), { name: "Error", code: "ENOENT", syscall: "uv_cwd" });
     assert.deepEqual(now(), before);
     // A path that starts in no folder does not need this one.

@@ -440,6 +440,7 @@ group(engine, "sealed-batches", [
   ["a disagreement is not asked about again", "an endless disagreement of two lists", ' || error.reason === "custody_list_conflict"', ""],
   ["a key answer that does not decode", "without a sealing key nothing is sealed or left: the fetch does not decode", "!answered(reply) && reply.undecoded"],
   ["a path that is tied to its call", "a path that ends with a separator or a dot names a folder", "[given, wholePath(given, from)]", "[given, given]"],
+  ["both paths before a look at a folder", "a relative path has the system's error when the folder of the call is gone", "  const [paths, old] = [pathsOf(called), replaced && pathsOf(replaced)];\n  return [placeOf(...paths), old && placeOfJob(...old)];", "  return [placeOf(...pathsOf(called)), replaced && placeOfJob(...pathsOf(replaced))];"],
   ["the files of a new batch", "a file that exists is never written over", "if (!fs.existsSync(taken)) continue;", "continue;"],
   ["an empty file at a new batch's name", "where there are no hard links, what an ended create left is empty", "info?.isFile() && info.size === 0n"],
   ["the folder of the body", "when the body has its name and the folder cannot be synced", "const unsynced = syncFolder(place.body);", "const unsynced = null;"],
