@@ -249,7 +249,7 @@ export interface ProviderPreferencesOptions {
   allowFallbacks?: boolean | null;
   requireParameters?: boolean | null;
   dataCollection?: "allow" | "deny" | null;
-  minPrivacy?: "any" | "no_store" | "zdr" | "confidential" | "e2e" | "e2ee" | null;
+  minPrivacy?: "any" | "no_store" | "zdr" | "verified" | "confidential" | "e2e" | "e2ee" | null;
   jurisdiction?: "us" | null;
   usage?: "credits" | "byok" | null;
   quantizations?: string[] | null;

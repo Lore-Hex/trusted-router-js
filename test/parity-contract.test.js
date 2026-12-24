@@ -42,6 +42,18 @@ import {
   TELEMETRY_RETENTION_MS,
 } from "../dist/internal/beacon.js";
 import { DEFAULT_USER_AGENT } from "../dist/internal/transport.js";
+import { needsVerifiedInference } from "../dist/internal/verified-inference.js";
+
+test("verified requests keep the verified transport", () => {
+  const base = "https://api.trustedrouter.com/v1";
+  const provider = ProviderPreferences.verified();
+  assert.deepEqual({ ...provider }, { min_privacy: "verified", data_collection: "deny" });
+  assert.ok(needsVerifiedInference(base, { provider }));
+  assert.ok(needsVerifiedInference(base, { model: "trustedrouter/verified" }));
+  assert.ok(needsVerifiedInference(base, { models: ["nyte/verified:fast"] }));
+  assert.ok(needsVerifiedInference("https://api.verified.trustedrouter.com/v1", {}));
+  assert.equal(needsVerifiedInference(base, { model: "other/verified" }), false);
+});
 
 test("exports stable routing and orchestration aliases", () => {
   assert.equal(ZDR_MODEL, "trustedrouter/zdr");
