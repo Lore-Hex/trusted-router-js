@@ -35,7 +35,11 @@ function oid(text) {
   }));
 }
 const extension = (id, critical, value) => sequence(oid(id), ...(critical ? [boolean(true)] : []), octets(value));
-const time = (seconds) => der(0x18, new Date(seconds * 1000).toISOString().replace(/[-:T]|\.\d+/g, ""));
+/** As X.509 has it: a year before 2050 has two digits, and strict verifiers take no other form. */
+function time(seconds) {
+  const text = new Date(seconds * 1000).toISOString().replace(/[-:T]|\.\d+/g, "");
+  return text < "2050" ? der(0x17, text.slice(2)) : der(0x18, text);
+}
 const commonName = (name) => name ? sequence(der(0x31, sequence(oid("2.5.4.3"), der(0x0c, name)))) : sequence();
 const algorithm = sequence(oid("1.2.840.10045.4.3.2")); // ECDSA with SHA-256
 const sized = (data) => bytes([data.length >> 8, data.length & 255], data);
