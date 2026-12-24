@@ -162,15 +162,15 @@ function readBundle(raw: Buffer): Bundle {
  * A copy of the bundle that names the digest of the list itself. Nothing signs
  * that member. A bundle may leave it out, as the Python client takes it, but the
  * package needs it: it compares it with the log entry's. One that is given must
- * be the list's own.
+ * be the list's own, in the form that the Python client takes: its two members
+ * and no other, and padded standard base64.
  */
 function withDigest({ document, signature, digest }: Bundle, raw: Buffer): Json {
-  const own = createHash("sha256").update(raw).digest();
-  if (digest !== null && !Buffer.from(String(memberOf(digest, "digest")), "base64").equals(own)) {
-    throw new Error("the bundle names another digest");
+  const own = createHash("sha256").update(raw).digest("base64");
+  if (digest !== null && !(isRecord(digest) && only(digest, ["algorithm", "digest"]) && digest.digest === own)) {
+    throw new Error("the bundle names another digest, or spells it in another way");
   }
-  const messageDigest = { algorithm: "SHA2_256", digest: own.toString("base64") };
-  return { ...document, messageSignature: { ...signature, messageDigest } };
+  return { ...document, messageSignature: { ...signature, messageDigest: { algorithm: "SHA2_256", digest: own } } };
 }
 
 /** The certificate that the log entry records is the one that the bundle gives. */

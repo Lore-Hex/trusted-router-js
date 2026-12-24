@@ -38,6 +38,12 @@ const nullDigest = (bundle) => { bundle.messageSignature.messageDigest = null; }
 const digestFor = (raw) => (bundle) => {
   bundle.messageSignature.messageDigest.digest = createHash("sha256").update(raw).digest("base64");
 };
+/** The list's own digest, in ways that a decoder may let pass, and that the Python client does not take. */
+const otherSpellings = [
+  ["whose digest is spelled without its padding", (digest) => { digest.digest = digest.digest.replace(/=+$/, ""); }],
+  ["whose digest is a list of one", (digest) => { digest.digest = [digest.digest]; }],
+  ["with another member in its digest", (digest) => { digest.unit = 1; }],
+].map(([name, edit]) => [name, {}, ({ messageSignature: { messageDigest } }) => { edit(messageDigest); }]);
 
 test("the signer, its issuer and the two hosts are compiled in", () => {
   const { policy } = vectors("sealing-document.json");
@@ -131,6 +137,7 @@ const signatureCases = [
   ["with the digest of other bytes", {}, digestFor(otherBytes)],
   ["with an empty digest", {}, (bundle) => { bundle.messageSignature.messageDigest.digest = ""; }],
   ["with a digest that has no value", {}, (bundle) => { delete bundle.messageSignature.messageDigest.digest; }],
+  ...otherSpellings,
   ["whose digest and log entry are of other bytes", { logged: otherBytes }, digestFor(otherBytes)],
   ["without a digest, over other bytes", { brokenSignature: true }, noDigest],
   ["without a digest, whose log entry is of other bytes", { logged: otherBytes }, noDigest],
@@ -244,6 +251,13 @@ for (const [name, options, verifier] of [["the packages", needsSigstore, package
       assert.deepEqual([evidence.custodyList, freshness.lists.length], [list, 1]);
     }
     refused(4, "custody_signature_invalid", () => check(verifier(), [newer, null]));
+  });
+  test(`a list whose bundle spells its digest in another way is passed over, with ${name}`, options, () => {
+    for (const [, given, edit] of otherSpellings) {
+      const newer = pairOf(listAt(100), given, edit);
+      assert.deepEqual(check(verifier(), [newer, pairOf(list)]).evidence.custodyList, list);
+      refused(4, "custody_signature_invalid", () => check(verifier(), [newer, null]));
+    }
   });
 }
 test("two lists of one time that differ are refused, whatever comes with them", () => {
