@@ -1,6 +1,33 @@
 # Changelog
 
-## Unreleased
+## 0.13.0 (unreleased)
+
+### Added
+
+- Sealed Pool orders are part of the preview. With `pool` a sealed batch is an order in
+  the Pool, on `/v1/chat/completions`, `/v1/responses` and `/v1/messages`, with a grade
+  as the model. For now a sealed order takes a `finish_within` from 60 seconds to three
+  days, `on_deadline: "cancel"`, which has to be given, and confidential providers only.
+  Its results can be read for 25 days after `endedAt`, and those of the other sealed
+  batches for 28. The README says how such an order ends, what it costs and what stays
+  visible.
+- When the gateway does not take the model or a term of a Pool order, the error names it
+  in `SealedCreateError.param` (`pool.on_deadline`, say), and its message says what such
+  an order may have there. When the gateway takes no sealed Pool orders from the account
+  now (`sealed_pool_unavailable`, `param` is `pool`), the error says that the same bytes
+  can go later. If the library knows that the body may have been sent before, it is a
+  `SealedCreateUncertainError` instead: an order may exist, and `refresh()` looks for it.
+
+### Fixed
+
+- `create` and `createUnsealed` refuse a `pool` that is no plain object. An empty text,
+  `false` or `0` was dropped without a word, and so was a term that the object inherits.
+- The errors that report `410 batch_expired` for a Pool order say that reading ends 25
+  days after `endedAt`. They said 28, which is right for the other sealed batches.
+
+## 0.12.0
+
+- Support the `verified` privacy floor with data collection denied. The existing `confidential` spelling remains available.
 
 ### Added
 
@@ -15,18 +42,6 @@
   with the API key that the call began with, and the library never seals the same
   requests twice by itself. `replaces` names a job whose requests are sealed again on
   your word. `createUnsealed` and `retrieveUnsealed` are today's unsealed batches.
-- With `pool` a sealed batch is an order in the Pool, on `/v1/chat/completions`,
-  `/v1/responses` and `/v1/messages`, with a grade as the model. For now a sealed order
-  takes a `finish_within` from 60 seconds to three days, `on_deadline: "cancel"`, which
-  has to be given, and confidential providers only. Its results can be read for 25 days
-  after `endedAt`, and those of the other sealed batches for 28. The README says how such
-  an order ends, what it costs and what stays visible.
-- When the gateway does not take the model or a term of a Pool order, the error names it
-  in `SealedCreateError.param` (`pool.on_deadline`, say), and its message says what such
-  an order may have there. When the gateway takes no sealed Pool orders from the account
-  now (`sealed_pool_unavailable`, `param` is `pool`), the error says that the same bytes
-  can go later. If the library knows that the body may have been sent before, it is a
-  `SealedCreateUncertainError` instead: an order may exist, and `refresh()` looks for it.
 - The job file is the one of the Python and Go clients: a job with an X25519 result
   key can be handed from one client to another. A job file that holds the private seed
   of an X-Wing result key cannot be opened here. The file holds the private half of
@@ -44,8 +59,8 @@
   of a request on a verified connection now also ends the set-up of that connection.
 
 Limits of the first version: Node only (a bundle for a browser leaves the sealed
-part out, and a sealed call there says so), the X25519 suite only, and complete
-results only. The README has the whole list.
+part out, and a sealed call there says so), the X25519 suite only, no sealed Pool
+orders, and complete results only. The README has the whole list.
 
 ### Fixed
 
@@ -58,7 +73,7 @@ results only. The README has the whole list.
 
 - The gateway's shared sealed batch vectors are copied into
   `test/fixtures/sealed-batches/`, with their source noted, and every case that
-  applies is run. Two of them are Pool jobs that the gateway's own code made.
+  applies is run.
 
 ## 0.11.1
 

@@ -3,16 +3,16 @@ import { unlessAborted } from "./abort.js";
 import { isRecord } from "./records.js";
 
 export function needsVerifiedInference(base: string, body: unknown): boolean {
-  if (new URL(base).hostname.toLowerCase().split(".").some(label => label === "trusted" || label === "confidential")) return true;
+  if (new URL(base).hostname.toLowerCase().split(".").some(label => ["trusted", "verified", "confidential"].includes(label))) return true;
   if (typeof body === "string") {
     try { body = JSON.parse(body) as unknown; } catch { return false; }
   }
   if (!isRecord(body)) return false;
   const floor = isRecord(body.provider) ? body.provider.min_privacy : null;
-  if (typeof floor === "string" && ["trusted","confidential","e2e","e2ee","max","maximum"].includes(floor.trim().toLowerCase())) return true;
+  if (typeof floor === "string" && ["trusted","verified","confidential","e2e","e2ee","max","maximum"].includes(floor.trim().toLowerCase())) return true;
   const fallbacks: unknown[] = Array.isArray(body.models) ? body.models : [];
   return [body.model, ...fallbacks].some(
-    id => typeof id === "string" && /^(trustedrouter|nyte)\/(trusted|confidential|e2e)(:|$)/i.test(id.trim()),
+    id => typeof id === "string" && /^(trustedrouter|nyte)\/(trusted|verified|confidential|e2e)(:|$)/i.test(id.trim()),
   );
 }
 
