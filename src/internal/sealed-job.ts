@@ -122,7 +122,14 @@ export function wholePath(given: string, from: () => string | null, system: path
   if (root && !needsDrive) return given;
   const folder = from();
   if (folder === null) return given;
-  return needsDrive ? system.parse(folder).root.replace(/[\\/]$/, "") + given : folder + system.sep + given;
+  if (!needsDrive) return folder + system.sep + given;
+  // `C:` or `\\host\share`. A folder in the extended spelling (`\\?\C:\`) gives none: Node finds the wrong root in some.
+  const front = /^(?:[a-z]:|\\\\(?![?.]\\)[^\\]+\\[^\\]+)/i.exec(folder);
+  if (!front) {
+    throw unfit("has no drive, and the process's folder does not begin with a plain drive or share: name the drive too, "
+      + "as in C:\\jobs\\batch.json");
+  }
+  return front[0] + given;
 }
 
 /** `given` is the path as the caller spelled it, for what is shown, and `whole` the same one made whole. */

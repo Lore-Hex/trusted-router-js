@@ -208,19 +208,30 @@ test("a path that hangs on no folder and no drive needs none", () => {
   }
 });
 
+const never = () => assert.fail("asked for a folder");
+const refusedOnWindows = (given, text, from = never) => assert.throws(() => wholePath(given, from, win32), (error) => {
+  assert.deepEqual([error.name, error.reason, error.path], ["SealedJobFileError", "job_file_invalid", given]);
+  assert.match(error.message, text);
+  return true;
+});
+
 test("on Windows a drive without its folder is refused, and so is a share without a file", () => {
-  const never = () => assert.fail("asked for a folder");
-  const refused = (given, text) => assert.throws(() => wholePath(given, never, win32), (error) => {
-    assert.deepEqual([error.name, error.reason, error.path], ["SealedJobFileError", "job_file_invalid", given]);
-    assert.match(error.message, text);
-    return true;
-  });
   for (const given of ["C:orders.json", "c:orders.json", String.raw`C:data\orders.json`, "C:../orders.json", "C:"]) {
-    refused(given, /has a drive without its folder: name that too, as in C:\\jobs\\batch\.json$/);
+    refusedOnWindows(given, /has a drive without its folder: name that too, as in C:\\jobs\\batch\.json$/);
   }
-  for (const given of [String.raw`\\server\share`, "//server/share"]) refused(given, /names a share, and no file on it$/);
+  for (const given of [String.raw`\\server\share`, "//server/share"]) refusedOnWindows(given, /names a share, and no file on it$/);
   for (const given of ["C:\\", "C:.", "C:data/..", String.raw`C:\data\..`, "data\\", "data/", "//server/share/"]) {
-    refused(given, /so it names a folder$/);
+    refusedOnWindows(given, /so it names a folder$/);
+  }
+});
+
+test("on Windows a path without a drive is refused when the process's folder has the extended spelling", () => {
+  const own = win32.toNamespacedPath(String.raw`\\server\share\work`); // `\\?\UNC\server\share\work`
+  for (const folder of [own, String.raw`\\?\UNC\server\share`, String.raw`\\?\D:\work`, String.raw`\\.\D:\work`]) {
+    for (const given of [String.raw`\daily\inbox\orders.json`, String.raw`\orders.json`, "/orders.json"]) {
+      refusedOnWindows(given, /has no drive, and .*: name the drive too, as in C:\\jobs\\batch\.json$/, () => folder);
+    }
+    assert.equal(wholePath("orders.json", () => folder, win32), String.raw`${folder}\orders.json`); // all of it goes in front
   }
 });
 
