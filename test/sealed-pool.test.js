@@ -1,14 +1,17 @@
 // Sealed Pool orders: two whole jobs that the gateway's own code made
 // (gateway/pool-job.json), read as a caller reads them, how long the results of
-// each kind of batch can be read, and the README's example.
+// each kind of batch can be read, what an error says of an order that is not taken,
+// and the README's example.
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
-import { parseHeader } from "../dist/internal/sealed-formats.js";
+import { inspect } from "node:util";
+import { parseHeader, POOL_FIELDS } from "../dist/internal/sealed-formats.js";
+import { decapsulateX25519, generateX25519, x25519Public } from "../dist/internal/sealed-hpke.js";
 import { bodyFileName, jobFileBytes } from "../dist/internal/sealed-job.js";
-import { refusal, refuse, reply, world } from "./support/sealed-gateway.js";
+import { lost, orders, refusal, refuse, reply, world } from "./support/sealed-gateway.js";
 import { b64, caseIds, epochs, hex, signing, vectors, X25519, XWING } from "./support/sealed-vectors.js";
 
 const { cases } = vectors("gateway/pool-job.json");
@@ -206,6 +209,297 @@ for (const [kind, more, days] of [["a managed batch", {}, 28], ["a Pool order", 
     await assert.rejects(create({ ...more, jobFile: file("second.json") }),
       (error) => refusal("SealedCreateError", "batch_expired", { outcome: "gone", statusCode: 410 })(error)
         && (error.message.match(/\d+-day/g) ?? []).join() === `${days}-day`);
+  });
+}
+
+// --- an order that the gateway does not take --------------------------------------------------------
+
+const { pool } = order;
+/** The error that a call ends with. */
+const errorOf = (call) => call.then(() => assert.fail("the call ended without an error"), (error) => error);
+const saidOf = ({ name, reason, outcome, statusCode, param }) => [name, reason, outcome, statusCode, param];
+const posts = ({ seen }) => seen.filter(({ method }) => method === "POST").map(({ body }) => body);
+const uncertain = (reason) => refusal("SealedCreateUncertainError", reason, { outcome: "uncertain" });
+
+/** What an order may have as its model and as each of its terms, by the name that an error gives. */
+const rules = {
+  model: 'A Pool order takes a grade as its model: "advanced", "professional" or "efficient".',
+  "pool.max_price": 'A Pool order takes as max_price a percentage in quotes from "0.01%" to "10000%", with at most two '
+    + 'decimal places ("85%", say).',
+  "pool.finish_within": "A sealed Pool order takes a finish_within from 60 seconds to three days, as a whole number with "
+    + 's, m, h or d ("4h", say), and not "instant".',
+  "pool.on_deadline": 'A sealed Pool order needs on_deadline: "cancel". Left out, it means "spot", which a sealed order '
+    + "cannot have.",
+  "pool.min_privacy": 'A sealed Pool order takes "confidential" as min_privacy, or none.',
+};
+const saysNo = (code, param) => `the gateway said no (400 ${code}, param ${param}); sending the same body again would `
+  + `not help, and the library does not seal again by itself. ${rules[param]} The model and the terms are part of what was `
+  + "sealed: to change one, create a new batch with a new job file. The answer is not signed, so it proves nothing about "
+  + "the batch.";
+
+test("there is a rule here for the model and for each term", () => {
+  assert.deepEqual(Object.keys(rules), ["model", ...POOL_FIELDS.map((name) => `pool.${name}`)]);
+});
+
+for (const [name, given, code, param, words] of [
+  ["a finish_within over three days", { ...pool, finish_within: "4d" }, "sealed_pool_unavailable", "pool.finish_within",
+    'a sealed pool batch takes a pool.finish_within of 60 seconds to 3 days, and not "instant"'],
+  ["a finish_within under a minute", { ...pool, finish_within: "30s" }, "bad_request", "pool.finish_within", "unit words"],
+  ["no on_deadline", { max_price: "85%", finish_within: "4h" }, "sealed_pool_unavailable", "pool.on_deadline",
+    'a sealed pool batch needs pool.on_deadline "cancel": left out it means "spot", which is not available'],
+  ["another min_privacy", { ...pool, min_privacy: "open" }, "sealed_pool_unavailable", "pool.min_privacy",
+    'a sealed pool batch takes only "confidential" as pool.min_privacy'],
+  ["a max_price without its sign", { ...pool, max_price: "85" }, "bad_request", "pool.max_price", "unit words"],
+]) {
+  test(`the error for a Pool order with ${name} names the term, and says what may be there`, async (t) => {
+    const { gateway, create, file, body, stored, time } = world(t);
+    gateway.createAnswers.push(() => refuse(400, code, { param, more: { message: words } }));
+    const error = await errorOf(create({ ...order, pool: given }));
+    // The whole message is the library's own: the gateway's words are not signed, and not in it.
+    assert.deepEqual([saidOf(error), error.message], [["SealedCreateError", code, "stopped", 400, param], saysNo(code, param)]);
+    // The terms went once, as they were given, and both files stay.
+    const [sent, ...more] = posts(gateway);
+    assert.deepEqual([JSON.parse(sent).pool, more, time.pauses], [given, [], []]);
+    assert.deepEqual([error.jobFile, stored().state, readFileSync(body(), "latin1") === sent], [file(), "sealed", true]);
+    // A new batch with a new job file, as the message says, is taken.
+    const again = await create({ ...order, jobFile: file("again.json") });
+    assert.deepEqual([await again.state(), posts(gateway).length], ["accepted", 2]);
+  });
+}
+
+for (const [name, given, reason] of [
+  ["an empty max_price", { ...pool, max_price: "" }, "invalid_value"],
+  ["a number for its max_price", { ...pool, max_price: 85 }, "invalid_value"],
+  ["no max_price", { finish_within: "4h", on_deadline: "cancel" }, "invalid_fields"],
+  ["an unknown term", { ...pool, price: "85%" }, "invalid_fields"],
+]) {
+  test(`a pool with ${name} is refused before anything is sealed or sent`, async (t) => {
+    const { gateway, create, dir } = world(t);
+    await assert.rejects(create({ ...order, pool: given }), refusal("SealedFormatError", reason, {}, /pool/));
+    assert.deepEqual([gateway.asked, readdirSync(dir)], [[], []]);
+  });
+}
+
+test("an error names only what the caller gave, and has rules for Pool orders alone", async (t) => {
+  const { gateway, create, file } = world(t);
+  const told = async (code, param, more = order) => {
+    gateway.createAnswers.push(() => refuse(400, code, { param, more: { message: "unit words" } }));
+    const error = await errorOf(create({ ...more, jobFile: file(`${posts(gateway).length}.json`) }));
+    assert.deepEqual([error.name, error.reason, error.outcome], ["SealedCreateError", code, "stopped"]);
+    assert.doesNotMatch(inspect(error), /unit words/);
+    return error;
+  };
+  // A model that is no grade, as a managed batch has one.
+  const model = await told("bad_request", "model", { ...order, model: "unit/model" });
+  assert.deepEqual([model.param, model.message], ["model", saysNo("bad_request", "model")]);
+  // The same answer about a managed batch says nothing of grades and terms.
+  const managed = await told("bad_request", "model", {});
+  assert.equal(managed.param, "model");
+  assert.match(managed.message, /^the gateway said no \(400 bad_request, param model\); /);
+  assert.doesNotMatch(managed.message, /grade|terms/);
+  // The form of the block. Whether such orders are taken at all is another matter.
+  const form = await told("bad_request", "pool");
+  assert.equal(form.param, "pool");
+  assert.match(form.message, /^the gateway said no \(400 bad_request, param pool\); /);
+  assert.doesNotMatch(form.message, /Pool orders|terms/);
+  // No other name in an answer is repeated.
+  for (const param of ["unit words", "pool.unit words", "pool.", "seal.suite", "", null, 7, ["pool"], { pool: "pool" }]) {
+    const other = await told("sealed_pool_unavailable", param);
+    assert.equal(other.param, null);
+    assert.match(other.message, /^the gateway said no \(400 sealed_pool_unavailable\); /);
+    assert.doesNotMatch(other.message, /param|terms/);
+  }
+});
+
+/** The answer of an instance that takes no sealed Pool orders from the account now. */
+const notNow = () => refuse(400, "sealed_pool_unavailable",
+  { param: "pool", more: { message: "a sealed create cannot carry a pool block" } });
+/** The create arrives, the order is taken, and the answer is lost. */
+const takenThenLost = (gateway) => (request) => {
+  gateway.open(request);
+  return lost();
+};
+const notThisSending = "the gateway takes no sealed Pool orders from this account now (400 sealed_pool_unavailable, "
+  + "param pool). It did not take this sending of the body, and the library does not seal again by itself. If anything else "
+  + "may have sent the same body (another call with this job file, or a fetch of yours that sends a request again), an order "
+  + "may exist: refresh() the job first, once no other call is working on its job file. The job file and the stored body are "
+  + "kept. As long as no acceptance is known, create({ jobFile }) can send the same bytes again once the gateway takes "
+  + "sealed Pool orders. The answer is not signed, so it proves nothing about the batch.";
+const maybeAnEarlierOne = "an instance of the gateway takes no sealed Pool orders from this account now (400 "
+  + "sealed_pool_unavailable, param pool). This body may have been sent before, and an earlier sending may have been "
+  + "accepted: refresh() the job first, once no other call is working on its job file. The batch may exist and may be "
+  + "running. The job file is kept as it is with the stored body: create it again from the job file (the same bytes), "
+  + "refresh it, or seal the requests again with `replaces` (then a second batch may run and be charged beside the first).";
+const stoppedNow = ["SealedCreateError", "sealed_pool_unavailable", "stopped", 400, "pool"];
+const uncertainNow = ["SealedCreateUncertainError", "sealed_pool_unavailable", "uncertain", 400, "pool"];
+
+test("a Pool order that is not taken now can go later, as the same bytes", async (t) => {
+  const { gateway, create, client, file, body, stored } = world(t);
+  gateway.createAnswers.push(notNow);
+  const error = await errorOf(create(order));
+  assert.deepEqual([saidOf(error), error.message], [stoppedNow, notThisSending]);
+  assert.deepEqual([error.jobFile, stored().state, existsSync(body())], [file(), "sealed", true]);
+  const job = await client.batches.create({ jobFile: file() });
+  const sent = posts(gateway);
+  assert.deepEqual([await job.state(), sent.length, new Set(sent).size, existsSync(body())], ["accepted", 2, 1, false]);
+});
+
+// A gateway that stops taking sealed Pool orders goes on with those that it has,
+// and it refuses a repeated create of one of them like a new one.
+for (const sender of ["this call", "another call"]) {
+  for (const found of ["running", "expired"]) {
+    test(`a Pool order that ${sender} may have sent before is not denied, and a read says that it is ${found}`, async (t) => {
+      const { gateway, create, client, file, body, stored } = world(t);
+      gateway.createAnswers.push(takenThenLost(gateway));
+      if (sender === "another call") await assert.rejects(create({ ...order, timeout: 0 }), uncertain("no_answer"));
+      gateway.createAnswers.push(notNow);
+      const error = await errorOf(sender === "this call" ? create(order) : client.batches.create({ jobFile: file() }));
+      assert.deepEqual([saidOf(error), error.message, error.jobFile], [uncertainNow, maybeAnEarlierOne, file()]);
+      const sent = posts(gateway);
+      const kept = () => [stored().state, existsSync(body()) && readFileSync(body(), "latin1") === sent[0]];
+      assert.deepEqual([sent.length, new Set(sent).size, kept()], [2, 1, ["sealed", true]]);
+      // What became of the earlier sending is for a read, which such an instance answers all the same.
+      const job = await client.batches.open(file());
+      if (found === "running") {
+        const { status, state, receiptVerified } = await job.refresh();
+        assert.deepEqual([status, state, receiptVerified, kept()], ["in_progress", "accepted", true, ["accepted", false]]);
+      } else {
+        gateway.readAnswers.push(() => refuse(410, "batch_expired"));
+        await assert.rejects(job.refresh(), refusal("SealedBatchReadError", "batch_expired", { outcome: "expired" }, /25-day/));
+        assert.deepEqual(kept(), ["sealed", true]);
+      }
+    });
+  }
+}
+
+// While a create's one request is under way, another call sends the same body from
+// the job file, and the order is taken. This call then meets an instance that takes no
+// such orders. What it can know is what the other call recorded in the job file.
+for (const [recorded, meanwhile, said, message, state] of [
+  ["its acceptance", async (send) => { await send(); }, null, null, "accepted"],
+  ["a refusal", async (send, gateway) => {
+    gateway.createAnswers.push(takenThenLost(gateway), (request) => gateway.refusal(request));
+    gateway.readAnswers.push(() => refuse(503, "sealing_key_unavailable"));
+    await assert.rejects(send(), refusal("SealedCreateRefusedError", "sealing_key_expired"));
+  }, uncertainNow, maybeAnEarlierOne, "refused"],
+  ["nothing", async (send, gateway) => {
+    gateway.createAnswers.push(takenThenLost(gateway));
+    await assert.rejects(send({ timeout: 0 }), uncertain("no_answer"));
+  }, stoppedNow, notThisSending, "sealed"],
+]) {
+  test(`a Pool order that another call made meanwhile is not denied: it recorded ${recorded}`, async (t) => {
+    const { gateway, create, clientOf, file, body, stored } = world(t);
+    gateway.createAnswers.push(async () => {
+      await meanwhile((more = {}) => clientOf().batches.create({ jobFile: file(), ...more }), gateway);
+      return notNow();
+    });
+    const call = create(order);
+    if (said === null) {
+      assert.equal(await (await call).state(), state);
+    } else {
+      const error = await errorOf(call);
+      assert.deepEqual([saidOf(error), error.message], [said, message]);
+    }
+    const sent = posts(gateway);
+    assert.deepEqual([stored().state, sent.length, new Set(sent).size, gateway.jobs.size],
+      [state, recorded === "a refusal" ? 3 : 2, 1, 1]);
+    assert.equal(existsSync(body()) && readFileSync(body(), "latin1") === sent[0], said !== null);
+    const { status, state: now, receiptVerified } = await (await clientOf().batches.open(file())).refresh();
+    assert.deepEqual([status, now, receiptVerified], ["in_progress", "accepted", true]);
+  });
+}
+
+test("the request that a Pool order may not contain is named to a caller that passes its result key again", async (t) => {
+  const { gateway, create, client, file } = world(t);
+  const own = generateX25519();
+  const resultKey = {
+    suite: X25519, publicKey: x25519Public(own), name: "unit", decapsulate: (enc) => decapsulateX25519(own, enc),
+  };
+  const unfit = (request) => gateway.detail(request, '{"index":1,"rule":"pool_request","message":"unit why"}');
+  gateway.createAnswers.push(() => refuse(503, "sealing_key_unavailable"), unfit, unfit);
+  await assert.rejects(create({ ...order, resultKey, timeout: 0 }), uncertain("sealing_key_unavailable"));
+  await assert.rejects(client.batches.create({ jobFile: file() }),
+    refusal("SealedCreateError", "detail_unverified", { outcome: "unchecked", param: null }, /\(result_key_missing\)/));
+  await assert.rejects(client.batches.create({ jobFile: file(), resultKey }),
+    refusal("SealedRequestRejectedError", "sealed_request_rejected", { outcome: "rejected", index: 1, param: null }));
+});
+
+test("with the stored body gone, a refresh says what the gateway answers", async (t) => {
+  // Without the body a create reads the batch, and takes only what the epoch
+  // signed. That the time for reading is over is no such thing.
+  const { gateway, create, client, file, body, stored } = world(t);
+  gateway.createAnswers.push(takenThenLost(gateway));
+  await assert.rejects(create({ ...order, timeout: 0 }), uncertain("no_answer"));
+  rmSync(body());
+  const over = () => refuse(410, "batch_expired");
+  gateway.readAnswers.push(over, over);
+  await assert.rejects(client.batches.create({ jobFile: file() }), refusal("SealedCreateUncertainError", "body_missing",
+    { outcome: "uncertain" }, /The batch may exist all the same: refresh\(\) the job to see what the gateway says of it$/));
+  await assert.rejects((await client.batches.open(file())).refresh(),
+    refusal("SealedBatchReadError", "batch_expired", { outcome: "expired" }, /25-day/));
+  assert.deepEqual([posts(gateway).length, stored().state, gateway.readAnswers], [1, "sealed", []]);
+});
+
+// --- an order that is taken ---------------------------------------------------------------------------
+
+// A new order is answered 202, and one that is there 200, however far it is.
+for (const status of ["validating", "in_progress", "failed"]) {
+  test(`a repeated create of a Pool order gives the job when the order is ${status}`, async (t) => {
+    const { gateway, create, body, stored } = world(t);
+    gateway.createAnswers.push(takenThenLost(gateway),
+      (request) => reply(200, { ...gateway.running(gateway.open(request)), status }));
+    const job = await create(order);
+    const sent = posts(gateway);
+    assert.deepEqual([await job.state(), sent.length, new Set(sent).size, [...gateway.jobs.keys()]], ["accepted", 2, 1, [job.id]]);
+    assert.deepEqual([typeof stored().receipt, existsSync(body())], ["string", false]);
+  });
+}
+
+for (const [end, kept, errors, cost] of [
+  ["completed", { "8-1": "0,2", "9-1": "1" }, {}, 120],
+  // One portion more, and a request that none of them had.
+  ["expired", { "8-1": "0", "9-1": "1", "11-2": "2" }, { 2: "batch_item_not_run" }, 80],
+  // An order that was refused: nothing ran.
+  ["failed", { "8-1": "0-2" }, { 0: "pool_insufficient_balance", 1: "pool_insufficient_balance", 2: "pool_insufficient_balance" }, 0],
+]) {
+  test(`a Pool order is followed until it is ${end}, and each answer says what became of its request`, async (t) => {
+    const { gateway, create, time } = world(t);
+    const job = await create(order);
+    const batch = gateway.jobs.get(job.id);
+    const runs = Object.fromEntries(Object.entries(kept).flatMap(([run, items]) =>
+      items.replace("0-2", "0,1,2").split(",").map((index) => [index, run])));
+    const failed = Object.keys(errors).length;
+    const summary = gateway.summaryOf(batch, {
+      status: end, completed: 3 - failed, failed, kept: Object.entries(kept).map(([run, items]) => ({ run, items })),
+      usage: { prompt_tokens: cost / 4, completion_tokens: cost / 8, cost_microdollars: cost, is_byok: false },
+    });
+    const errorAt = (index) => errors[index] ? { code: errors[index], message: "unit why" } : null;
+    const answers = orders.map(({ custom_id: customId }, index) => gateway.answerOf(batch, index, {
+      run: runs[index],
+      ...(errorAt(index) ? { plaintext: JSON.stringify({ custom_id: customId, response: null, error: errorAt(index) }) } : {}),
+    }));
+    const finished = () => reply(200, gateway.finished(batch, { summary, answers }));
+    // Its order is placed, it runs, and it is brought to its end: a job in each of these goes on.
+    const running = ["validating", "in_progress", "finalizing"];
+    const says = running.map((status) => () => reply(200, { ...gateway.running(batch), status }));
+    for (const [place, status] of running.entries()) {
+      gateway.readAnswers.push(says[place], says[place]);
+      const now = await job.refresh();
+      assert.deepEqual([now.status, now.ended, now.summary, now.receiptVerified], [status, false, null, true]);
+      await assert.rejects(all(job.results()),
+        refusal("SealedBatchReadError", "not_finished", { outcome: "not_finished" }, new RegExp(`its status is ${status},`)));
+    }
+    // `wait` goes on past all three, and gives whichever end the summary says.
+    gateway.readAnswers.push(...says, finished);
+    const done = await job.wait({ timeout: 30 * hour });
+    assert.deepEqual([done.status, done.ended, done.state, time.pauses.length], [end, true, "accepted", 3]);
+    const { summary: last } = done;
+    assert.deepEqual([last.status, last.count, last.completed, last.failed, last.usage.costMicrodollars],
+      [end, 3, 3 - failed, failed, cost]);
+    gateway.readAnswers.push(finished);
+    const results = await all(job.results());
+    assert.deepEqual(results.map(({ index, customId, run, error, response }) => [index, customId, run, error, response === null]),
+      orders.map(({ custom_id: customId }, index) => [index, customId, runs[index], errorAt(index), errorAt(index) !== null]));
   });
 }
 

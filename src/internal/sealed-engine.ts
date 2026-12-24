@@ -78,6 +78,20 @@ const namedStatuses: readonly unknown[] = [
   "validating", "in_progress", "finalizing", "completed", "failed", "expired", "cancelling", "cancelled",
 ];
 
+// The model and the terms of a Pool order, by the name that an answer gives them in
+// `error.param`, and what may be there. An answer can also name `pool`, the whole
+// block, which has no rule here. No other name goes into an error.
+const poolTakes: ReadonlyMap<string, string> = new Map([
+  ["model", 'A Pool order takes a grade as its model: "advanced", "professional" or "efficient".'],
+  ["pool.max_price", 'A Pool order takes as max_price a percentage in quotes from "0.01%" to "10000%", with at most two '
+    + 'decimal places ("85%", say).'],
+  ["pool.finish_within", "A sealed Pool order takes a finish_within from 60 seconds to three days, as a whole number with "
+    + 's, m, h or d ("4h", say), and not "instant".'],
+  ["pool.on_deadline", 'A sealed Pool order needs on_deadline: "cancel". Left out, it means "spot", which a sealed order '
+    + "cannot have."],
+  ["pool.min_privacy", 'A sealed Pool order takes "confidential" as min_privacy, or none.'],
+]);
+
 function codeOf({ body }: Answer, limit = MAX_CREATE_REPLY_BYTES): string | null {
   const code = unlessRefused(() => errorCode(readApiAnswer(body, limit, "answer")));
   return code === null || namedCodes.includes(code) ? code : unknownCode;
@@ -502,7 +516,8 @@ export async function resend(call: SealedCall, place: JobPlace): Promise<JobFile
   const found = await createEvidence(call, place, viewOf(job), true);
   if (found) return accept(place, job, found.receipt);
   throw new SealedCreateUncertainError("the stored body is gone, so the create cannot be sent again; a read of the "
-    + "batch by its id found nothing that the epoch signed. The batch may exist all the same", "body_missing", place.given);
+    + "batch by its id found nothing that the epoch signed. The batch may exist all the same: refresh() the job to see "
+    + "what the gateway says of it", "body_missing", place.given);
 }
 
 // --- what an answer to a create says ---------------------------------------------------------
@@ -511,20 +526,32 @@ type Outcome =
   | { kind: "accepted"; receipt: string }
   | { kind: "refused"; reason: string; refusal: string }
   | { kind: "rejected" | "not_taken" }
+  | { kind: "pool_not_taken"; detail: string }
   | { kind: "uncertain"; reason: string; detail: string }
   | No;
 
-/** The gateway said no. `gone` is a 410's. */
+/** The gateway said no. `gone` is a 410's. `param` is what the answer names of the create, if it does. */
 interface No {
   kind: "stopped" | "gone";
   reason: string;
   detail: string;
+  param?: string | null;
 }
 
+/** The `error` of an answer, which nothing signs. */
+const errorIn = ({ body }: Answer): unknown =>
+  memberOf(unlessRefused(() => readApiAnswer(body, MAX_CREATE_REPLY_BYTES, "answer")), "error");
+
 /** An unknown field is answered so, and `seal` is the field that is named. */
-function sealIsUnknown({ body }: Answer): boolean {
-  const error = memberOf(unlessRefused(() => readApiAnswer(body, MAX_CREATE_REPLY_BYTES, "answer")), "error");
+function sealIsUnknown(reply: Answer): boolean {
+  const error = errorIn(reply);
   return memberOf(error, "param") === "seal" && memberOf(error, "code") === "bad_request";
+}
+
+/** What the answer names of the create, when that is the model, the pool or one of its terms. */
+function paramOf(reply: Answer): string | null {
+  const param = memberOf(errorIn(reply), "param");
+  return typeof param === "string" && (param === "pool" || poolTakes.has(param)) ? param : null;
 }
 
 /** What the epoch signed in an answer to a create, or the rule by which it does not verify. */
@@ -568,7 +595,10 @@ function classify(reply: Reply, view: BatchView): Outcome {
     const code = codeOf(reply, MAX_REJECTED_ANSWER_BYTES);
     if (code === "sealed_request_rejected") return { kind: "rejected" };
     if (code === "bad_request" && sealIsUnknown(reply)) return { kind: "not_taken" };
-    return { kind: "stopped", reason: code ?? "bad_request", detail: describe(reply) };
+    const param = paramOf(reply);
+    const detail = describe(reply) + (param === null ? "" : `, param ${param}`);
+    if (code === "sealed_pool_unavailable" && param === "pool") return { kind: "pool_not_taken", detail };
+    return { kind: "stopped", reason: code ?? "bad_request", detail, param };
   }
   const code = codeOf(reply);
   if (status === 410) return { kind: "gone", reason: code ?? "gone", detail: describe(reply) };
@@ -635,9 +665,11 @@ async function send(call: SealedCall, place: JobPlace, job: JobFile, body: Buffe
       }
       case "rejected":
         throw await rejected(call, reply, view, job, file);
-      case "not_taken": {
+      case "not_taken": case "pool_not_taken": {
         const current = readJobFile(place, job.batchId);
         if (current.state === "accepted") return current; // another sending of this body was accepted
+        // A refusal in the job file is another call's, which had sent this body before.
+        if (outcome.kind === "pool_not_taken") throw poolNotTaken(outcome.detail, file, first && current.state === "sealed");
         throw notTaken(file, first);
       }
       case "stopped": case "gone":
@@ -673,6 +705,31 @@ function notTaken(file: string, first: boolean): SealedCreateError {
     + `answer that settled it, so another instance may have taken it. ${mayExist}`, reason, file, 400);
 }
 
+/**
+ * An instance takes no sealed Pool orders from this account now. It says so to a
+ * repeated create too, also when the batch exists: the gateway can stop taking such
+ * creates while it goes on with the orders that it has. So after an earlier sending
+ * nothing is settled, and a read may tell more: how the order stands, or that the
+ * time for reading it is over. This call knows its own attempts and what the job
+ * file records. Another sending of the body is recorded there only once something
+ * signed has come back for it.
+ */
+function poolNotTaken(detail: string, file: string, first: boolean): SealedCreateError {
+  const reason = "sealed_pool_unavailable";
+  if (first) {
+    return new SealedCreateError(`the gateway takes no sealed Pool orders from this account now (${detail}). It did not `
+      + "take this sending of the body, and the library does not seal again by itself. If anything else may have sent the "
+      + "same body (another call with this job file, or a fetch of yours that sends a request again), an order may exist: "
+      + "refresh() the job first, once no other call is working on its job file. The job file and the stored body are "
+      + "kept. As long as no acceptance is known, create({ jobFile }) can send the same bytes again once the gateway "
+      + "takes sealed Pool orders. The answer is not signed, so it proves nothing about the batch.",
+    reason, "stopped", file, 400, "pool");
+  }
+  return new SealedCreateUncertainError("an instance of the gateway takes no sealed Pool orders from this account now "
+    + `(${detail}). This body may have been sent before, and an earlier sending may have been accepted: refresh() the job `
+    + `first, once no other call is working on its job file. ${mayExist}`, reason, file, 400, "pool");
+}
+
 // Answers after which the same bytes may go through later, once their cause is
 // put right: a key, an access, a route, or a size limit on the way.
 const sendLater: readonly (number | null)[] = [401, 403, 404, 413];
@@ -684,17 +741,23 @@ const keyLost = "The gateway reports that the sealing key was lost before the ba
 const readWindowClosed = (batchId: string): string => `The ${isPoolBatch(batchId) ? 25 : 28}-day read window from endedAt `
   + "has closed. The gateway no longer serves the results. Keep the job file and any results you saved.";
 
-function stopped({ kind, reason, detail }: No, status: number | null, file: string, batchId: string): SealedCreateError {
+function stopped({ kind, reason, detail, param = null }: No, status: number | null, file: string,
+                 batchId: string): SealedCreateError {
   let hint = "";
   if (status === 410 && reason === "sealing_key_lost") hint = ` ${keyLost}`;
   if (status === 410 && reason === "batch_expired") hint = ` ${readWindowClosed(batchId)}`;
+  const rule = param === null ? undefined : poolTakes.get(param);
+  if (rule !== undefined && isPoolBatch(batchId)) {
+    hint = ` ${rule} The model and the terms are part of what was sealed: to change one, create a new batch with a new job `
+      + "file.";
+  }
   const lost = ["batch_deleted", "batch_expired", "sealing_key_lost"].includes(reason);
   const again = sendLater.includes(status) && !lost
     ? "sending the same body again now would not help, and the library does not seal again by itself. The job file and "
       + "the stored body are kept: once that is put right, create({ jobFile }) sends the same bytes again."
     : "sending the same body again would not help, and the library does not seal again by itself.";
   return new SealedCreateError(`the gateway said no (${detail}); ${again}${hint} The answer is not signed, so it proves `
-    + "nothing about the batch.", reason, kind, file, status);
+    + "nothing about the batch.", reason, kind, file, status, param);
 }
 
 async function rejected(call: SealedCall, reply: Reply, view: BatchView, job: JobFile, file: string): Promise<SealedCreateError> {

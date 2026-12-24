@@ -804,8 +804,17 @@ For now the gateway takes these terms. The library sends them as you give them:
 
 A `pool` without a valid form (no `max_price`, an unknown term or an empty value, say)
 ends `create` with `SealedFormatError` before anything is sealed or sent. A term that
-the gateway does not take ends it with `SealedCreateError`. The terms are part of what
-was sealed: to change one, create a new batch with a new job file.
+the gateway does not take ends it with `SealedCreateError`, whose `param` names it
+(`pool.on_deadline`, say). The terms are part of what was sealed: to change one, create
+a new batch with a new job file.
+
+When the error's `reason` is `sealed_pool_unavailable` and its `param` is `pool`, the
+gateway instance that answered takes no sealed Pool orders from your account now. If the
+job file already has an acceptance, `create` gives the job instead. If the library knows
+that the body may have been sent before, the error is a `SealedCreateUncertainError`: the
+earlier sending may have been accepted, so `refresh()` the job first, once no other call
+is working on its job file. (When `reason` is `bad_request`, `pool` is about the form of
+the block.)
 
 The results come at the end, all together. With an active API key, and unless the
 sealing key or an answer was lost or the time for reading is over, `wait()` gives the

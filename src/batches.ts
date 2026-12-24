@@ -482,11 +482,11 @@ export class Batches {
    * have. Its `min_privacy` is `"confidential"`, or left out. The terms are sent as
    * you give them. A `pool` without a valid form ends the call with
    * `SealedFormatError` before anything is sealed or sent, and a term that the
-   * gateway does not take ends it with `SealedCreateError`. The create does not check
-   * the credit for the order. If the gateway records a refusal for too little
-   * credit, the job ends as `failed`. If it first records that the time to place the
-   * order is over (one hour from the create, or `finish_within` if that is shorter),
-   * the job ends as `expired`. Neither costs anything.
+   * gateway does not take ends it with `SealedCreateError`, whose `param` names it.
+   * The create does not check the credit for the order. If the gateway records a
+   * refusal for too little credit, the job ends as `failed`. If it first records that
+   * the time to place the order is over (one hour from the create, or `finish_within`
+   * if that is shorter), the job ends as `expired`. Neither costs anything.
    *
    * `replaces` names the job file of a batch whose requests these are, sealed
    * again on your word: a second batch may then run and be charged beside the
