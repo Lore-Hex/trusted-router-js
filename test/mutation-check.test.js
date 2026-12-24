@@ -18,11 +18,12 @@ for (const scenario of ["stale", "surviving", "killed", "endless", "compile erro
       writeFileSync(join(directory, "dist/guard.js"), output);
       writeFileSync(join(directory, "package.json"), '{"type":"module"}');
       const uses = 'import assert from "node:assert/strict"; import test from "node:test"; import { guarded } from "../dist/guard.js"; ';
-      writeFileSync(join(directory, "test/guard.test.js"), {
-        killed: `${uses}test("guard", () => assert.equal(guarded, true));`,
+      const programs = new Map([
+        ["killed", `${uses}test("guard", () => assert.equal(guarded, true));`],
         // The timer stays, so no version of Node ends this by itself.
-        endless: `${uses}test("guard", async () => { if (!guarded) await new Promise(() => { setInterval(() => {}, 1_000); }); });`,
-      }[scenario] ?? 'import test from "node:test"; test("guard", () => {});');
+        ["endless", `${uses}test("guard", async () => { if (!guarded) await new Promise(() => { setInterval(() => {}, 1_000); }); });`],
+      ]);
+      writeFileSync(join(directory, "test/guard.test.js"), programs.get(scenario) ?? 'import test from "node:test"; test("guard", () => {});');
       const mutation = { name: scenario, file: "src/guard.ts", before: scenario === "stale" ? "absent pattern" : "true", after: scenario === "compile error" ? "!!!" : "false", test: "test/guard.test.js", pattern: "guard" };
       const env = { ...process.env };
       delete env.NODE_TEST_CONTEXT;

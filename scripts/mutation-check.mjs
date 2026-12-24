@@ -123,9 +123,9 @@ for (const { name, file, before, after, test, pattern, needs } of sealedMutation
 function compile(file) {
   buildSync({ entryPoints: [file], outfile: file.replace(/^src\//, "dist/").replace(/\.ts$/, ".js"), format: "esm", platform: "node", target: "node20", logLevel: "silent" });
 }
-// A mutation can leave a test waiting for a promise that never settles. Node 22 fails such a test when nothing else is
-// left to do, and Node 24 waits for ever. So each test has a time limit, and one that reaches it has failed. What it
-// leaves open, a timer for example, does not keep the test program running.
+// A mutation can leave a test waiting for a promise that never settles. Node 22.23.2 failed such a test when nothing
+// else was left to do, and Node 24.22.1 kept waiting. So each test has a time limit, and one that reaches it has failed.
+// What it leaves open, a timer for example, does not keep the test program running.
 export function checkSourceMutation(c, limitMs = 20_000) {
   const original = readFileSync(c.file, "utf8");
   // Mutate every occurrence of the same boundary (message paths and event entry points).
