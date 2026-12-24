@@ -17,6 +17,7 @@ import { Buffer, isUtf8 } from "node:buffer";
 import crypto from "node:crypto";
 import fs, { type BigIntStats } from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { isRecord } from "./records.js";
 import { SealedFormatError, SealedJobFileError } from "./sealed-errors.js";
 import {
@@ -137,11 +138,15 @@ export function encodeJobFile(job: JobFile): Buffer {
  */
 export function jobFileBytes(job: JobFile): Buffer {
   const raw = encodeJobFile(job);
+  let reopened: JobFile;
   try {
-    decodeJobFile(raw);
+    reopened = decodeJobFile(raw);
   } catch (error) {
     if (!(error instanceof SealedJobFileError)) throw error;
     throw refused(`the job file would not reopen (${error.message}); it is not written`, error.reason);
+  }
+  if (!isDeepStrictEqual(reopened, job)) {
+    throw refused("the job file would not reopen as it was written; it is not written");
   }
   return raw;
 }

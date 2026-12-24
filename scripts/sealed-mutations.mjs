@@ -319,7 +319,8 @@ const jobFile = "internal/sealed-job.ts";
 const shared = (name) => `shared job file: ${name}$`;
 const other = (name) => `job file refused: ${name}`;
 group(jobFile, "sealed-job", [
-  ["it opens again before it is written", "a job that would not open again as itself is not written", "    decodeJobFile(raw);\n", ""],
+  ["it opens again before it is written", "a job that would not open again as itself is not written", "reopened = decodeJobFile(raw)", "reopened = job"],
+  ["it opens again as the same job", "a job that would open again as another value is not written", "if (!isDeepStrictEqual(reopened, job))", "if (false)"],
   ["a name that is taken", "files are for their owner only, and a new one never replaces another", 'fs.openSync(file, "wx", 0o600)', 'fs.openSync(file, "w", 0o600)'],
   ["the mode of a new file", "files are for their owner only", 'fs.openSync(this.#temporary, "wx", 0o600)', 'fs.openSync(this.#temporary, "wx", 0o644)'],
   ["a synced file", "a new file has only a private name until it is whole and synced", "    fs.fsyncSync(this.#descriptor);\n", ""],

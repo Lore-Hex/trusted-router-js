@@ -134,6 +134,13 @@ test("a job that would not open again as itself is not written", () => {
   assert.throws(() => jobFileBytes({ ...job, epoch: { ...job.epoch, sealNotAfter: -0 } }), { reason: "job_file_mismatch" });
 });
 
+test("a job that would open again as another value is not written", () => {
+  const job = sealed();
+  const evidence = { ...job.keyEvidence, more: "what the file has no member for" };
+  assert.throws(() => jobFileBytes({ ...job, keyEvidence: evidence }),
+    { reason: "job_file_invalid", message: /would not reopen as it was written/ });
+});
+
 const folder = (t) => {
   const directory = fs.mkdtempSync(join(tmpdir(), "sealed-job-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
