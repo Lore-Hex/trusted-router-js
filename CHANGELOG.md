@@ -15,9 +15,12 @@
   that the call began with, and the library never seals the same requests twice by
   itself. `replaces` names a job whose requests are sealed again on your word.
   `createUnsealed` and `retrieveUnsealed` are today's unsealed batches.
-- The job file is the one of the Python and Go clients: a job that one of them
-  sealed can be read here, and the other way round. It holds the private half of the
-  result key, so it is created readable by its owner only, and never written over.
+- The job file is the one of the Python and Go clients: a job with an X25519 result
+  key can be handed from one client to another. A job file that holds the private seed
+  of an X-Wing result key cannot be opened here. The file holds the private half of
+  the result key, unless you keep that elsewhere. On Linux and macOS it is created
+  readable by its owner only; on Windows it takes the access rules of its folder. A
+  new job never writes over a file that is there.
 - A new sealed batch needs `@sigstore/bundle`, `@sigstore/tuf` and
   `@sigstore/verify`, which are optional peer dependencies. They are loaded when a
   batch is sealed and at no other time. Without them `create` refuses
@@ -25,6 +28,8 @@
   package still has no runtime dependencies of its own.
 - What goes wrong with a sealed batch has a family of errors of its own,
   `SealedBatchError`, each with a stable `reason`.
+- `verifyGatewaySession()` and `verifyGatewayAttestation()` take a `signal`. An abort
+  of a request on a verified connection now also ends the set-up of that connection.
 
 Limits of the first version: Node only (a bundle for a browser leaves the sealed
 part out, and a sealed call there says so), the X25519 suite only, no sealed Pool

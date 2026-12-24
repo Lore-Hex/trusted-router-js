@@ -1,6 +1,6 @@
 // The production check of the sealing key: it fetches the evidence of steps 2
 // and 4 for itself, over connections of its own, and keeps the Sigstore root
-// and the history of custody lists for the life of the process.
+// and the history of custody lists for as long as this module stays loaded.
 import { Buffer } from "node:buffer";
 import https, { type RequestOptions } from "node:https";
 import tls from "node:tls";
@@ -202,7 +202,8 @@ export class ProductionSealingKeyChecker implements SealingKeyChecker {
 }
 
 /**
- * This process's one production checker, so that its list history (never an
- * older list after a newer one) holds across creates and across clients.
+ * The one production checker of this loaded copy of the package, so that its
+ * list history (never an older list after a newer one) holds across creates and
+ * across clients. A worker thread, or a second copy of the package, has its own.
  */
 export const productionChecker: SealingKeyChecker = new ProductionSealingKeyChecker();

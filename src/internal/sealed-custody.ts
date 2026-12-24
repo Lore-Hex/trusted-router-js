@@ -239,7 +239,7 @@ function stands(custody: CustodyList, logTime: number, document: SealingKeyDocum
 /**
  * Checks answers with the Sigstore root in use, and remembers the newest list
  * that it accepted: an older one is refused from then on. The memory lasts as
- * long as this object, which is the life of the process.
+ * long as this object.
  */
 export class CustodyVerifier {
   readonly #sigstore: Sigstore;

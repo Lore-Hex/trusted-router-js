@@ -577,14 +577,19 @@ things stay as they are:
 
 - The provider that runs the model sees each request and its answer, as with any
   other call. A model on a confidential route is the choice where that matters.
-- The number of requests and their sizes, the timing, the model, the totals of
-  tokens and the API key that owns the batch are visible to the gateway's operator.
+- The gateway's operator sees what prices and routes the requests, as with any
+  other call: the API key that owns the batch, the endpoint, the number of requests
+  and their sizes, the timing, and for each request its model and fallback models,
+  its service tier, the names of the parameters that it uses, its kinds of input
+  (text or images, say), its routing wishes, the provider that was chosen, and the
+  estimated and counted tokens.
 - If every enclave that holds the key stops, the key is gone, and a batch that has
   not finished cannot be (`outcome` `"key_lost"`, below).
 
 Sealed batches need Node 20 or later, because a job file needs a file system.
 **Making a new one needs three more packages**, which check the Sigstore
-signature of the custody list. They are optional peer dependencies of this one:
+signature of the custody list. They are optional peer dependencies of this one, and
+on the Node 20 line they need 20.5 or later:
 
 ```bash
 npm install @lore-hex/trusted-router @sigstore/bundle@3 @sigstore/tuf@3 @sigstore/verify@2
@@ -615,7 +620,16 @@ that you pass in as `resultKey`, the job file keeps only its name and public hal
 On Linux and macOS both files are readable by you only (mode 0600). Windows does
 not keep that mode: there they take the access rules of their folder, so keep them
 in a folder only you can read. The Python and Go clients use the same file, so a
-job that one client sealed can be read by another.
+job with an X25519 result key, as every job made here has, can be handed from one
+client to another.
+
+Let one program at a time work on a job file. Each change is made to what the file
+says at that moment, so an acceptance or a receipt that another program saved is
+kept, but nothing locks the file. If syncing the folder of the files to its disk
+fails, `create` sends nothing (`folder_not_synced`); where the system has no such
+sync, as on Windows, it goes on. On a file system without hard links, a create that
+ended before it had sent anything can leave an empty file at one of the two names: a
+call then says so (`job_file_empty`), and both can be deleted.
 
 What each call checks before it returns anything:
 
@@ -636,9 +650,10 @@ A create whose outcome is not known (no answer, one that cannot be read or does 
 verify, a `429`, a `5xx`) is sent again, the same bytes, while another attempt fits
 in `timeout` milliseconds: 300,000 for a create and 60,000 for a read unless you
 say otherwise. The first attempt is always made, and one under way is not cut
-short; `signal` ends a call at once. The library never seals the same requests a
-second time by itself. If the outcome stays unknown, `SealedCreateUncertainError`
-says that **the batch may exist**, and both files stay. Then
+short; `signal` ends a call at once, whatever it waits for. The library never seals
+the same requests a second time by itself. If the outcome stays unknown,
+`SealedCreateUncertainError` says that **the batch may exist**, and both files stay.
+Then
 
 - `create({ jobFile })` alone sends the stored body again,
 - `refresh()` of the opened job looks for the batch, or
@@ -666,20 +681,24 @@ contact support with the batch ID to ask for a refund.
 
 Before it seals, a new `create` checks the sealing key, in six steps:
 
-1. The answer to `GET /sealing-key`, of at most 1 MiB.
+1. The answer to `GET /sealing-key`, of at most 1 MiB. This one endpoint is read
+   uncompressed.
 2. Its attestation token: Google's signature, the issuer, the audience, its times,
    and the claims of a production Confidential Space.
 3. The token's binding of the exact bytes of the key document.
 4. A custody list from `trust.trustedrouter.com` or its mirror
    `trust.quill.lorehex.co`. At least one host's list must verify against that same
    host's Sigstore bundle, and the newest one that does and is within its times is
-   used. In one process an older list is refused after a newer one.
+   used. After a newer list an older one is refused. That history belongs to one
+   loaded copy of this package: a worker thread, like a new process, starts with its
+   own.
 5. The image that the token names is on that list.
 6. The epoch's seal window, with a minute to spare.
 
 Right before the encapsulation the clock is read again and every rule that time can
 change is applied once more, and again right after it. If that decision fails, the
-key is fetched and checked once more. Unless every check passes, `create` throws
+key is fetched and checked once more, except when two lists of one time differ:
+another look may show only one of them. Unless every check passes, `create` throws
 `SealingKeyError` with its `step` and `reason`: it seals nothing, leaves no file
 behind and sends no batch. Without the three packages it refuses at step 4
 (`sigstore_missing`), before anything is fetched. At step 6 `no_preferred_epoch`
@@ -695,9 +714,11 @@ The first version has these limits:
 - **Node only.** The package still imports in a browser, where a sealed call says
   that it needs Node.
 - **X25519 only.** The answers and requests have no protection against a later
-  quantum computer. The Python and Go clients can also use the X-Wing suite, and
-  this library does not open the answers of a job that they made with an X-Wing
-  result key (`SealedCryptoUnavailableError`).
+  quantum computer. The Python and Go clients can also use the X-Wing suite. A job
+  file of theirs that holds the private seed of an X-Wing result key cannot be
+  opened here at all, not even for the job's state (`SealedCryptoUnavailableError`):
+  read such a job with the client that made it. Where that key is kept elsewhere,
+  the job can be followed and verified here, but its answers cannot be opened.
 - **No sealed Pool orders.** The preview's gateway refuses a sealed create that has
   `pool` (`sealed_pool_unavailable`).
 - **No orchestration models**, such as Fusion or an advisor
