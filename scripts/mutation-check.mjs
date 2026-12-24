@@ -1,6 +1,7 @@
 // Run after npm run build. Each mutation is restored even when its check throws.
 // These are runtime regression checks: esbuild permits the old unsafe TS assertions.
-// With arguments, only the mutations whose names hold one of them are run.
+// With arguments, only the mutations whose names hold one of them are run. It is
+// an error when none is run.
 import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
@@ -168,7 +169,7 @@ function main(only) {
   } finally { rmSync(mutantDir, { recursive: true, force: true }); }
   for (const name of notRun.filter(chosen)) console.log(`NOT RUN, the @sigstore packages are not here: ${name}`);
   console.log(`${report.filter((r) => r.killed).length}/${report.length} mutations killed`);
-  if (report.some((r) => !r.killed)) process.exitCode = 1;
+  if (report.length === 0 || report.some((r) => !r.killed)) process.exitCode = 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) main(process.argv.slice(2));

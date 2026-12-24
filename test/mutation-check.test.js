@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 const runner = new URL("../scripts/mutation-check.mjs", import.meta.url).href;
 for (const scenario of ["stale", "surviving", "killed", "compile error"]) {
@@ -33,3 +34,15 @@ for (const scenario of ["stale", "surviving", "killed", "compile error"]) {
     }
   });
 }
+
+test("mutation gate: a name that no mutation has is an error", () => {
+  const directory = mkdtempSync(join(tmpdir(), "tr-mutation-gate-"));
+  try {
+    mkdirSync(join(directory, "src"));
+    const result = spawnSync(process.execPath, [fileURLToPath(runner), "no such mutation"], { cwd: directory, encoding: "utf8" });
+    assert.equal(result.stdout, "0/0 mutations killed\n");
+    assert.equal(result.status, 1, result.stderr);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
