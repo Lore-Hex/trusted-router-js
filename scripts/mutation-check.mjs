@@ -123,7 +123,10 @@ for (const { name, file, before, after, test, pattern, needs } of sealedMutation
 function compile(file) {
   buildSync({ entryPoints: [file], outfile: file.replace(/^src\//, "dist/").replace(/\.ts$/, ".js"), format: "esm", platform: "node", target: "node20", logLevel: "silent" });
 }
-export function checkSourceMutation(c) {
+// A mutation can leave a test waiting for a promise that never settles. Node 22 fails such a test when nothing else is
+// left to do, and Node 24 waits for ever. So each test has a time limit, and one that reaches it has failed. What it
+// leaves open, a timer for example, does not keep the test program running.
+export function checkSourceMutation(c, limitMs = 20_000) {
   const original = readFileSync(c.file, "utf8");
   // Mutate every occurrence of the same boundary (message paths and event entry points).
   const mutant = typeof c.before === "string" ? original.split(c.before).join(c.after) : original.replace(c.before, c.after);
@@ -134,7 +137,7 @@ export function checkSourceMutation(c) {
     writeFileSync(c.file, mutant);
     compile(c.file);
     // Parse a stable format instead of Node's version/terminal-dependent default.
-    const run = spawnSync(process.execPath, ["--test", "--test-reporter=tap", `--test-name-pattern=${c.pattern}`, c.test], { encoding: "utf8" });
+    const run = spawnSync(process.execPath, ["--test", "--test-reporter=tap", `--test-timeout=${limitMs}`, "--test-force-exit", `--test-name-pattern=${c.pattern}`, c.test], { encoding: "utf8" });
     const failed = /\nnot ok /m.test(run.stdout);
     const killed = run.status !== 0 && failed;
     const failures = [...run.stdout.matchAll(/^not ok \d+ - (.+)$/gm)].map((m) => m[1]);
@@ -150,7 +153,7 @@ export function checkSourceMutation(c) {
 
 function main(only) {
   const chosen = (name) => only.length === 0 || only.some((text) => name.includes(text));
-  const report = cases.filter(({ name }) => chosen(name)).map(checkSourceMutation);
+  const report = cases.filter(({ name }) => chosen(name)).map((c) => checkSourceMutation(c));
   const mutantDir = mkdtempSync("src/mutation-");
   const mutantFile = `${mutantDir}/lint.ts`;
   try {

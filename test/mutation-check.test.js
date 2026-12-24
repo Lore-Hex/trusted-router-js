@@ -7,7 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const runner = new URL("../scripts/mutation-check.mjs", import.meta.url).href;
-for (const scenario of ["stale", "surviving", "killed", "compile error"]) {
+for (const scenario of ["stale", "surviving", "killed", "endless", "compile error"]) {
   test(`mutation gate: ${scenario} mutation has the correct exit and restores files`, () => {
     const directory = mkdtempSync(join(tmpdir(), "tr-mutation-gate-"));
     try {
@@ -17,14 +17,17 @@ for (const scenario of ["stale", "surviving", "killed", "compile error"]) {
       writeFileSync(join(directory, "src/guard.ts"), source);
       writeFileSync(join(directory, "dist/guard.js"), output);
       writeFileSync(join(directory, "package.json"), '{"type":"module"}');
-      writeFileSync(join(directory, "test/guard.test.js"), scenario === "killed"
-        ? 'import assert from "node:assert/strict"; import test from "node:test"; import { guarded } from "../dist/guard.js"; test("guard", () => assert.equal(guarded, true));'
-        : 'import test from "node:test"; test("guard", () => {});');
+      const uses = 'import assert from "node:assert/strict"; import test from "node:test"; import { guarded } from "../dist/guard.js"; ';
+      writeFileSync(join(directory, "test/guard.test.js"), {
+        killed: `${uses}test("guard", () => assert.equal(guarded, true));`,
+        // The timer stays, so no version of Node ends this by itself.
+        endless: `${uses}test("guard", async () => { if (!guarded) await new Promise(() => { setInterval(() => {}, 1_000); }); });`,
+      }[scenario] ?? 'import test from "node:test"; test("guard", () => {});');
       const mutation = { name: scenario, file: "src/guard.ts", before: scenario === "stale" ? "absent pattern" : "true", after: scenario === "compile error" ? "!!!" : "false", test: "test/guard.test.js", pattern: "guard" };
       const env = { ...process.env };
       delete env.NODE_TEST_CONTEXT;
-      const result = spawnSync(process.execPath, ["--input-type=module", "-e", `import { checkSourceMutation } from ${JSON.stringify(runner)}; checkSourceMutation(${JSON.stringify(mutation)});`], { cwd: directory, encoding: "utf8", env });
-      assert.equal(result.status, scenario === "killed" ? 0 : 1, result.stderr);
+      const result = spawnSync(process.execPath, ["--input-type=module", "-e", `import { checkSourceMutation } from ${JSON.stringify(runner)}; checkSourceMutation(${JSON.stringify(mutation)}, 1_000);`], { cwd: directory, encoding: "utf8", env, timeout: 30_000 });
+      assert.equal(result.status, ["killed", "endless"].includes(scenario) ? 0 : 1, result.stderr);
       if (scenario === "stale") assert.match(result.stderr, /Mutation target missing/);
       if (scenario === "surviving") assert.match(result.stderr, /SURVIVED/);
       assert.equal(readFileSync(join(directory, "src/guard.ts"), "utf8"), source);
