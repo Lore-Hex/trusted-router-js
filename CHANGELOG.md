@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `client.batches`: batches, sealed by default, as a preview, for the gateway's
+  four batch endpoints. `create` checks the sealing key, seals every request on this
+  machine, writes a job file and the sealed body before it sends the batch, and
+  accepts the batch only on what the key's epoch signed for it. `refresh` and `wait`
+  check the receipt and, once the job has ended, the signed summary. `results` gives
+  nothing until the summary and the whole set of answers have passed their checks,
+  and `verify` makes those checks on a saved answer without the network. A create
+  whose outcome is not known is sent again byte for byte, always with the API key
+  that the call began with, and the library never seals the same requests twice by
+  itself. `replaces` names a job whose requests are sealed again on your word.
+  `createUnsealed` and `retrieveUnsealed` are today's unsealed batches.
+- The job file is the one of the Python and Go clients: a job that one of them
+  sealed can be read here, and the other way round. It holds the private half of the
+  result key, so it is created readable by its owner only, and never written over.
+- A new sealed batch needs `@sigstore/bundle`, `@sigstore/tuf` and
+  `@sigstore/verify`, which are optional peer dependencies. They are loaded when a
+  batch is sealed and at no other time. Without them `create` refuses
+  (`SealingKeyError`, step 4, `sigstore_missing`) before anything is fetched. The
+  package still has no runtime dependencies of its own.
+- What goes wrong with a sealed batch has a family of errors of its own,
+  `SealedBatchError`, each with a stable `reason`.
+
+Limits of the first version: Node only (a bundle for a browser leaves the sealed
+part out, and a sealed call there says so), the X25519 suite only, no sealed Pool
+orders, and complete results only. The README has the whole list.
+
+### Internal
+
+- The gateway's shared sealed batch vectors are copied into
+  `test/fixtures/sealed-batches/`, with their source noted, and every case that
+  applies is run.
+
 ## 0.11.1
 
 - Includes the verified inference SDK changes from the unpublished 0.11.0 tag.

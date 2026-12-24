@@ -547,6 +547,179 @@ Send `Connection: close` (or otherwise avoid connection reuse) between
 retries — a kept-alive connection pins every retry to the same instance and
 the loop never converges.
 
+## Encrypted batches (preview)
+
+`client.batches` sends many requests as one job, for the gateway's four batch
+endpoints: `/v1/chat/completions`, `/v1/responses`, `/v1/messages` and
+`/v1/embeddings`. A batch is **sealed** unless you ask for an unsealed one. While
+the gateway does not take sealed batches from your account, `create` says so
+(`SealedBatchesNotTakenError`).
+
+Every batch says how it is protected, in its `sealed` field:
+
+- `sealed: true`: each request is encrypted on your machine to the gateway's
+  sealing key. The checks below establish that when the key's attestation token
+  was minted, an enclave running an image on the signed custody list held the
+  key's private half. Each answer comes back signed by the key's epoch and
+  encrypted to a result key: one that the library makes on your machine, or one
+  that you pass in as `resultKey` and keep elsewhere. Its public half goes to the
+  gateway in the batch's header; its private half is never sent.
+- `sealed: false`: an unsealed batch, encrypted at rest using the cloud key
+  service. Its answers are not sealed to you.
+- `provider_native: true`: an unsealed batch that was uploaded to a model provider
+  as a file to get the provider's batch price. Never set on a sealed batch.
+
+**What sealing protects, and what it does not.** The private half of the sealing
+key exists only inside attested gateway enclaves, and one enclave hands it only to
+another whose image is on the custody list. So nobody, the operator included, can
+read a sealed batch without first publishing a gateway release that does it. Three
+things stay as they are:
+
+- The provider that runs the model sees each request and its answer, as with any
+  other call. A model on a confidential route is the choice where that matters.
+- The number of requests and their sizes, the timing, the model, the totals of
+  tokens and the API key that owns the batch are visible to the gateway's operator.
+- If every enclave that holds the key stops, the key is gone, and a batch that has
+  not finished cannot be (`outcome` `"key_lost"`, below).
+
+Sealed batches need Node 20 or later, because a job file needs a file system.
+**Making a new one needs three more packages**, which check the Sigstore
+signature of the custody list. They are optional peer dependencies of this one:
+
+```bash
+npm install @lore-hex/trusted-router @sigstore/bundle@3 @sigstore/tuf@3 @sigstore/verify@2
+```
+
+```js
+const job = await client.batches.create({
+  endpoint: "/v1/chat/completions",
+  model: "meta-llama/llama-3.3-70b-instruct",
+  requests: [{ custom_id: "a", body: { messages: [{ role: "user", content: "hi" }] } }],
+  jobFile: "orders-2026-12.sealed.json",     // the job is kept here
+});
+await job.wait({ timeout: 26 * 3_600_000 }); // up to 25 hours for the job, and time to poll
+for await (const result of job.results()) {  // verified and opened, in request order
+  console.log(result.customId, result.response, result.error);
+}
+
+// Later, in another process:
+const again = await client.batches.open("orders-2026-12.sealed.json");
+```
+
+**The job file is the job.** `create` writes it, and the sealed body beside it
+(`orders-2026-12.sealed.body`), before it sends the batch. For a result key that
+the library made, it holds the key's private seed in the clear: whoever has the
+file can read the answers, and without it nobody can. Keep it where your secrets
+live; the library never prints the seed and never puts it in an error. For a key
+that you pass in as `resultKey`, the job file keeps only its name and public half.
+On Linux and macOS both files are readable by you only (mode 0600). Windows does
+not keep that mode: there they take the access rules of their folder, so keep them
+in a folder only you can read. The Python and Go clients use the same file, so a
+job that one client sealed can be read by another.
+
+What each call checks before it returns anything:
+
+- `create` returns the job once something that the key's epoch signed for the
+  batch verifies (its receipt, as a rule); the job file then says `accepted`.
+- `refresh()` of a running job gives its `status` and `requestCounts` as the
+  gateway says them: they are not signed, and nothing checks them. Once the job has
+  ended, the signed final summary is checked, and `status` is the summary's. Use
+  `summary.count`, `summary.completed` and `summary.failed` for verified counts.
+- `wait({ timeout })` refreshes until a final summary verifies, and gives that
+  status. Like `refresh()` it does not say whether the set of answers is complete.
+- `results()` gives nothing until the summary and the whole set of answers have
+  passed their checks; each answer is opened as it is given.
+- `verify(bytes)` makes those checks, without the network, on the answer to a read
+  that you saved as it came.
+
+A create whose outcome is not known (no answer, one that cannot be read or does not
+verify, a `429`, a `5xx`) is sent again, the same bytes, while another attempt fits
+in `timeout` milliseconds: 300,000 for a create and 60,000 for a read unless you
+say otherwise. The first attempt is always made, and one under way is not cut
+short; `signal` ends a call at once. The library never seals the same requests a
+second time by itself. If the outcome stays unknown, `SealedCreateUncertainError`
+says that **the batch may exist**, and both files stay. Then
+
+- `create({ jobFile })` alone sends the stored body again,
+- `refresh()` of the opened job looks for the batch, or
+- `create({ ..., replaces: "the old job file" })` seals the requests again, knowing
+  that a second batch may then run and be charged beside the first.
+
+Every attempt of a create goes with the API key that the call began with, which the
+batch belongs to. Give sealed batches a `fetchImpl` that sends each request once:
+the library cannot see what a fetch of your own sends again. A private model needs
+a client with an image-pinned `gatewayPolicy`, sealed or not.
+
+What goes wrong has an error of a family of its own, `SealedBatchError`, with a
+`reason` that is stable: `SealingKeyError` (nothing was sealed), `SealedCreateError`
+and its kinds, `SealedBatchReadError` and `SealedCheckError`. An answer of the
+gateway that nothing signs is named by its code and never quoted. A request that is
+not valid is named by the signed detail that the gateway sealed to you
+(`SealedRequestRejectedError`): its message can be about your request, so treat it
+as private.
+
+**Save finished results before the deadline.** A finished batch is served for 28
+days from `endedAt` in the signed summary. After that a read ends with
+`SealedBatchReadError` whose `outcome` is `"expired"`, and once storage has removed
+the batch, `"not_found"`. If it is `"key_lost"`, keep the job file private and
+contact support with the batch ID to ask for a refund.
+
+Before it seals, a new `create` checks the sealing key, in six steps:
+
+1. The answer to `GET /sealing-key`, of at most 1 MiB.
+2. Its attestation token: Google's signature, the issuer, the audience, its times,
+   and the claims of a production Confidential Space.
+3. The token's binding of the exact bytes of the key document.
+4. A custody list from `trust.trustedrouter.com` or its mirror
+   `trust.quill.lorehex.co`. At least one host's list must verify against that same
+   host's Sigstore bundle, and the newest one that does and is within its times is
+   used. In one process an older list is refused after a newer one.
+5. The image that the token names is on that list.
+6. The epoch's seal window, with a minute to spare.
+
+Right before the encapsulation the clock is read again and every rule that time can
+change is applied once more, and again right after it. If that decision fails, the
+key is fetched and checked once more. Unless every check passes, `create` throws
+`SealingKeyError` with its `step` and `reason`: it seals nothing, leaves no file
+behind and sends no batch. Without the three packages it refuses at step 4
+(`sigstore_missing`), before anything is fetched. At step 6 `no_preferred_epoch`
+means that the gateway offers no key to seal to just now, so try again later.
+Google's key set and the lists are fetched on connections of their own, which take
+no proxy and no certificate authority from the environment. `@sigstore/tuf` updates the Sigstore root from
+`tuf-repo-cdn.sigstore.dev`, at the first check and then at the first one after 12
+hours, or after 10 minutes when an update failed. Until one succeeds, the root that
+ships with that package is used.
+
+The first version has these limits:
+
+- **Node only.** The package still imports in a browser, where a sealed call says
+  that it needs Node.
+- **X25519 only.** The answers and requests have no protection against a later
+  quantum computer. The Python and Go clients can also use the X-Wing suite, and
+  this library does not open the answers of a job that they made with an X-Wing
+  result key (`SealedCryptoUnavailableError`).
+- **No sealed Pool orders.** The preview's gateway refuses a sealed create that has
+  `pool` (`sealed_pool_unavailable`).
+- **No orchestration models**, such as Fusion or an advisor
+  (`sealed_model_unavailable`). A request whose body asks for one, or for web
+  search, fails and is not charged.
+- **Complete results only**, and no deletion by the owner. A read brings the whole
+  set of answers, which is held in memory while it is checked.
+- **50,000 requests and 10 MiB** in one batch at most. The 10 MiB are the sealed
+  body's, which is about 7.5 MiB of requests.
+- The command-line program has no commands for batches.
+
+Unsealed batches are today's API, and need none of this:
+
+```js
+const batch = await client.batches.createUnsealed({
+  endpoint: "/v1/chat/completions",
+  model: "meta-llama/llama-3.3-70b-instruct",
+  requests: [{ custom_id: "a", body: { messages: [{ role: "user", content: "hi" }] } }],
+});
+console.log(await client.batches.retrieveUnsealed(batch.id));
+```
+
 ## Bring your own fetch
 
 Pass `fetchImpl` for custom transports (proxies, retries you manage,
