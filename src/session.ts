@@ -271,8 +271,13 @@ function watchSocketState(socket: TLSSocket) {
   const onClose = () => {
     state.closed = true;
   };
+  // Until the session is given out nobody else can listen to its socket. Between
+  // the steps of the set-up an error would go unheard, which ends the process. It
+  // destroys the socket, and that is what assertSocketPinnable refuses.
+  const onError = () => {};
   socket.once("end", onEnd);
   socket.once("close", onClose);
+  socket.on("error", onError);
   return {
     get ended() {
       return state.ended;
@@ -283,6 +288,7 @@ function watchSocketState(socket: TLSSocket) {
     cleanup() {
       socket.off("end", onEnd);
       socket.off("close", onClose);
+      socket.off("error", onError);
     },
   };
 }

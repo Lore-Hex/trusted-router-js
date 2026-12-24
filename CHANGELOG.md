@@ -35,6 +35,11 @@ Limits of the first version: Node only (a bundle for a browser leaves the sealed
 part out, and a sealed call there says so), the X25519 suite only, no sealed Pool
 orders, and complete results only. The README has the whole list.
 
+### Fixed
+
+- A connection that is reset while `verifyGatewaySession()` fetches the key set now
+  rejects the promise. The error went unheard before, which ended the process.
+
 ### Internal
 
 - The gateway's shared sealed batch vectors are copied into

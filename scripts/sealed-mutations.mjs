@@ -498,6 +498,7 @@ group("session.ts", "session", [
   ["an abort in the handshake", setUp("handshake"), "await unlessAborted(waitForSecureConnect(socket, timeoutMs), signal);", "await waitForSecureConnect(socket, timeoutMs);"],
   ["an abort before the attestation response", setUp("attestation response"), "      timeoutMs,\n    }), signal);", "      timeoutMs,\n    }), null);"],
   ["the signal of the key set", setUp("fetch of the key set"), "      jwksUrl,\n      signal,\n", "      jwksUrl,\n"],
+  ["an error that nobody else can hear", "a connection that is reset while the key set is fetched", '  socket.on("error", onError);\n', ""],
   ["an abort in the check of the token", setUp("check of the token"), "await unlessAborted(assertSocketPinnable(socket, socketState), signal);", "await assertSocketPinnable(socket, socketState);"],
 ]);
 group("attestation.ts", "session", [

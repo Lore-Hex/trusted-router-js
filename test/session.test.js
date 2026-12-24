@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import dns from "node:dns";
-import { createServer as createTcpServer } from "node:net";
+import { connect as connectTcp, createServer as createTcpServer } from "node:net";
 import { createServer } from "node:tls";
 import test from "node:test";
 import { createServer as createHttpsServer } from "node:https";
@@ -295,6 +295,44 @@ for (const step of ["handshake", "attestation response", "fetch of the key set",
     assert.equal(looked.mock.callCount(), 0);
   });
 }
+
+test("a connection that is reset while the key set is fetched is refused, and no error goes unheard", async (t) => {
+  const keyPair = await genKeypair();
+  const certSha = createHash("sha256").update(pemToDer(TEST_CERT)).digest("hex");
+  const server = createServer({ key: TEST_KEY, cert: TEST_CERT, minVersion: "TLSv1.3" }, (socket) => {
+    socket.on("error", () => {});
+    socket.once("data", async (head) => {
+      const exporter = socket.exportKeyingMaterial(EXPORTER_LENGTH, EXPORTER_LABEL);
+      const body = await makeAttestationBody(keyPair, { certSha, exporter, nonce: parseNonce(head.toString("latin1")) });
+      socket.write(Buffer.concat([Buffer.from(`HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\n\r\n`), body]));
+    });
+  });
+  // Only a plain TCP socket can be reset, so the client speaks to a relay.
+  let client;
+  const relay = createTcpServer((socket) => {
+    client = socket;
+    const behind = connectTcp(server.address().port, "127.0.0.1");
+    for (const end of [socket, behind]) {
+      end.on("error", () => {});
+      t.after(() => { end.destroy(); });
+    }
+    socket.pipe(behind).pipe(socket);
+  });
+  for (const each of [server, relay]) {
+    await listen(each);
+    t.after(() => { each.close(); });
+  }
+  const keys = [await publicJwk(keyPair)];
+  t.mock.method(globalThis, "fetch", async () => {
+    client.resetAndDestroy();
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+    return Response.json({ keys });
+  });
+  await assert.rejects(verifyGatewaySession({
+    baseUrl: `https://localhost:${relay.address().port}/v1`, connectIp: "127.0.0.1", ca: TEST_CERT, timeoutMs: 5_000,
+    policy: { audience: "quill-cloud", imageDigest: "sha256:loopback", imageReference: "localhost/test:session" },
+  }), { name: "AttestationVerificationError", message: /TLS socket ended or closed/ });
+});
 
 test("an abort does not wait for a verification that does not listen to it, and closes its late session", async () => {
   const stop = new AbortController();
