@@ -142,6 +142,8 @@ group("internal/sealed-engine.ts", "sealed-trust", [
 
 const custody = "internal/sealed-custody.ts";
 const refusedForm = (name) => `a bundle ${name} is refused by its form`;
+const digestText = "a digest's text is read as Python reads it";
+const digestLeftOut = "the newest list is used though a digest is left out or ends with a line feed, with a stand-in";
 group(custody, "sealed-custody", [
   ["the members of a bundle", refusedForm("with another member"), "Object.keys(document).length !== 3 || ", ""],
   ["the kind of a bundle", refusedForm("of another version"), "mediaType !== bundleMedia || ", ""],
@@ -149,11 +151,19 @@ group(custody, "sealed-custody", [
   ["the certificate of a bundle", refusedForm("without its certificate"), '\n      || !isRecord(memberOf(material, "certificate"))', ""],
   ["the members of a signature", refusedForm("with another member in its signature"), '!only(signature, ["messageDigest", "signature"])\n      || ', ""],
   ["the digest of a signature", refusedForm("with another digest"), '\n      || (digest !== null && memberOf(digest, "algorithm") !== "SHA2_256")', ""],
-  ["a digest that is left out", "the newest list is used though a bundle leaves out its digest, with a stand-in", "bundleFromJSON(withDigest(read, raw))", "bundleFromJSON(document)"],
-  ["a digest that is null", "the newest list is used though a bundle leaves out its digest, with a stand-in", '"messageDigest") ?? null', '"messageDigest")'],
-  ["a digest of other bytes", "a list whose bundle names another digest is passed over, with a stand-in", 'digest !== null && !(isRecord(digest) && only(digest, ["algorithm", "digest"]) && digest.digest === own)'],
+  ["a digest that is left out", digestLeftOut, "bundleFromJSON(withDigest(read, raw))", "bundleFromJSON(document)"],
+  ["a digest that is null", digestLeftOut, '"messageDigest") ?? null', '"messageDigest")'],
+  ["a digest of other bytes", "a list whose bundle names another digest is passed over, with a stand-in", 'digest !== null && !(isRecord(digest) && only(digest, ["algorithm", "digest"])\n      && typeof digest.digest === "string" && readBase64(digest.digest)?.equals(own))'],
   ["the members of a digest", "a list whose bundle spells its digest in another way is passed over, with a stand-in", ' && only(digest, ["algorithm", "digest"])', ""],
-  ["the spelling of a digest", "a list whose bundle spells its digest in another way is passed over, with a stand-in", "digest.digest === own", 'Buffer.from(String(digest.digest), "base64").toString("base64") === own'],
+  ["a digest that is no text", "a list whose bundle spells its digest in another way is passed over, with a stand-in", 'typeof digest.digest === "string" && readBase64(digest.digest)', "readBase64(String(digest.digest))"],
+  ["a digest by its bytes", "a list counts, or is passed over, as Python reads the digest of its bundle, with a stand-in", "readBase64(digest.digest)?.equals(own)", 'digest.digest === own.toString("base64")'],
+  ["the decoder of a digest", "a list counts, or is passed over, as Python reads the digest of its bundle, with a stand-in", "readBase64(digest.digest)?.equals(own)", 'Buffer.from(digest.digest, "base64").equals(own)'],
+  ["a digest beyond ASCII", digestText, String.raw`/[\u0080-\uffff]/.test(text)`],
+  ["other characters in a digest", digestText, "} else if (alphabet.includes(letter)) {", "} else {"],
+  ["the padding of a digest before its last letter", digestText, "      pads = 0;\n", ""],
+  ["the letters of a digest after a padding", digestText, "      pads++;\n", "      if (letters.length % 4 > 1 && letters.length % 4 + ++pads > 3) break;\n"],
+  ["a letter of a digest that is left over", digestText, "last === 1 || ", ""],
+  ["the padding that a digest needs", digestText, " || (last > 1 && last + pads < 4)", ""],
   ["one log entry", refusedForm("with two log entries"), "entries.length === 1 ? entries[0]", "entries.length > 0 ? entries[0]"],
   ["the log's promise", refusedForm("without the log's promise"), '!isRecord(memberOf(entry, "inclusionPromise")) || ', ""],
   ["the log's time", refusedForm("without a log time"), 'typeof at !== "string" || !/^[1-9][0-9]{0,15}$/.test(at)\n      || BigInt(at) > maxSafe', "false"],

@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { CustodyVerifier, HOSTS, ISSUER, loadSigstore, SIGNER } from "../dist/internal/sealed-custody.js";
+import { CustodyVerifier, HOSTS, ISSUER, loadSigstore, readBase64, SIGNER } from "../dist/internal/sealed-custody.js";
 import { SUITE_X25519 } from "../dist/internal/sealed-formats.js";
 import { Authority, installed, needsSigstore, NOW, standIn, verifierOf } from "./support/sealed-authority.js";
 import { digestOf, Holder } from "./support/sealed-evidence.js";
@@ -38,6 +38,9 @@ const nullDigest = (bundle) => { bundle.messageSignature.messageDigest = null; }
 const digestFor = (raw) => (bundle) => {
   bundle.messageSignature.messageDigest.digest = createHash("sha256").update(raw).digest("base64");
 };
+const lineFeed = (bundle) => { bundle.messageSignature.messageDigest.digest += "\n"; };
+/** One list, its digest in many spellings, and the bytes that Python reads in each. `source` says how they were made. */
+const spelled = JSON.parse(readFileSync(new URL("fixtures/digest-spellings.json", import.meta.url)));
 /** The list's own digest, in ways that a decoder may let pass, and that the Python client does not take. */
 const otherSpellings = [
   ["whose digest is spelled without its padding", (digest) => { digest.digest = digest.digest.replace(/=+$/, ""); }],
@@ -208,6 +211,12 @@ test("a real public bundle verifies under the packaged root, and is no custody l
     /verified\. The Sigstore root could not be updated: the packaged Sigstore root may be outdated$/);
 });
 
+// --- the digest beside the signature ---
+
+test("a digest's text is read as Python reads it", () => {
+  for (const { name, digest, bytes } of spelled.cases) assert.equal(readBase64(digest)?.toString("hex") ?? null, bytes, name);
+});
+
 // --- the choice between the lists ---
 
 const listAt = (seconds, edit = () => {}) => holder.list((value) => { value.issued_at += seconds; edit(value); });
@@ -224,11 +233,11 @@ test("the newest list that passes is used, whichever host has it", () => {
   }
 });
 for (const [name, options, verifier] of [["the packages", needsSigstore, packages], ["a stand-in for them", {}, simple]]) {
-  test(`the newest list is used though a bundle leaves out its digest, with ${name}`, options, () => {
-    for (const leaveOut of [noDigest, nullDigest]) {
+  test(`the newest list is used though a digest is left out or ends with a line feed, with ${name}`, options, () => {
+    for (const edit of [noDigest, nullDigest, lineFeed]) {
       for (const [older, newer] of [
-        [pairOf(list), pairOf(listAt(100), {}, leaveOut)], [pairOf(list, {}, leaveOut), pairOf(listAt(100))],
-        [pairOf(list, {}, leaveOut), pairOf(listAt(100), {}, leaveOut)],
+        [pairOf(list), pairOf(listAt(100), {}, edit)], [pairOf(list, {}, edit), pairOf(listAt(100))],
+        [pairOf(list, {}, edit), pairOf(listAt(100), {}, edit)],
       ]) {
         for (const pairs of [[older, newer], [newer, older]]) {
           const { evidence, freshness } = check(verifier(), pairs);
@@ -238,7 +247,7 @@ for (const [name, options, verifier] of [["the packages", needsSigstore, package
         }
       }
       // The older list still has the image. The newer one decides.
-      const removed = pairOf(listAt(100, (value) => { value.image_digests = [digestOf("another image")]; }), {}, leaveOut);
+      const removed = pairOf(listAt(100, (value) => { value.image_digests = [digestOf("another image")]; }), {}, edit);
       for (const pairs of [[pairOf(list), removed], [removed, pairOf(list)]]) {
         refused(5, "image_digest_not_in_custody_list", () => check(verifier(), pairs));
       }
@@ -251,6 +260,20 @@ for (const [name, options, verifier] of [["the packages", needsSigstore, package
       assert.deepEqual([evidence.custodyList, freshness.lists.length], [list, 1]);
     }
     refused(4, "custody_signature_invalid", () => check(verifier(), [newer, null]));
+  });
+  test(`a list counts, or is passed over, as Python reads the digest of its bundle, with ${name}`, options, () => {
+    const raw = Buffer.from(spelled.list);
+    const own = createHash("sha256").update(raw).digest("hex");
+    for (const { name: spelling, digest, bytes } of spelled.cases) {
+      const [older, newer] = [pairOf(list), pairOf(raw, {}, (bundle) => { bundle.messageSignature.messageDigest.digest = digest; })];
+      const expected = bytes === own ? [raw, 2] : [list, 1];
+      for (const pairs of [[older, newer], [newer, older]]) {
+        const { evidence, freshness } = check(verifier(), pairs);
+        assert.deepEqual([evidence.custodyList, freshness.lists.length], expected, spelling);
+      }
+      if (bytes === own) assert.deepEqual(check(verifier(), [newer, null]).evidence.custodyBundle, newer.bundle, spelling);
+      else refused(4, "custody_signature_invalid", () => check(verifier(), [newer, null]));
+    }
   });
   test(`a list whose bundle spells its digest in another way is passed over, with ${name}`, options, () => {
     for (const [, given, edit] of otherSpellings) {

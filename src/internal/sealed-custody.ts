@@ -158,19 +158,49 @@ function readBundle(raw: Buffer): Bundle {
   return { document, signature, digest, entry, logTime: Number(at) };
 }
 
+const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/**
+ * The bytes that the Python client reads in a base64 text, or null where it
+ * refuses the text. It reads with `base64.b64decode`, as Python 3.13.15 has it:
+ * what is not in the standard alphabet is passed over, "-" and "_" too, and so is
+ * a "=" that a letter follows. The last group needs its padding, and may have
+ * more of it. Bits that are left over count for nothing. (Some older versions,
+ * 3.12.3 for one, read no further than the first complete padding.)
+ */
+export function readBase64(text: string): Buffer | null {
+  if (/[\u0080-\uffff]/.test(text)) return null;
+  let letters = "";
+  let pads = 0; // since the last letter
+  for (const letter of text) {
+    if (letter === "=") {
+      pads++;
+    } else if (alphabet.includes(letter)) {
+      letters += letter;
+      pads = 0;
+    }
+  }
+  const last = letters.length % 4;
+  if (last === 1 || (last > 1 && last + pads < 4)) return null;
+  return Buffer.from(letters, "base64");
+}
+
 /**
  * A copy of the bundle that names the digest of the list itself. Nothing signs
  * that member. A bundle may leave it out, as the Python client takes it, but the
- * package needs it: it compares it with the log entry's. One that is given must
- * be the list's own, in the form that the Python client takes: its two members
- * and no other, and padded standard base64.
+ * package needs it: it compares it with the log entry's. One that is given has
+ * its two members and no other, and its text gives the list's own digest, read
+ * as the Python client reads it. If only one client took a spelling, the two
+ * could go by different lists.
  */
 function withDigest({ document, signature, digest }: Bundle, raw: Buffer): Json {
-  const own = createHash("sha256").update(raw).digest("base64");
-  if (digest !== null && !(isRecord(digest) && only(digest, ["algorithm", "digest"]) && digest.digest === own)) {
-    throw new Error("the bundle names another digest, or spells it in another way");
+  const own = createHash("sha256").update(raw).digest();
+  if (digest !== null && !(isRecord(digest) && only(digest, ["algorithm", "digest"])
+      && typeof digest.digest === "string" && readBase64(digest.digest)?.equals(own))) {
+    throw new Error("the bundle names another digest");
   }
-  return { ...document, messageSignature: { ...signature, messageDigest: { algorithm: "SHA2_256", digest: own } } };
+  const messageDigest = { algorithm: "SHA2_256", digest: own.toString("base64") };
+  return { ...document, messageSignature: { ...signature, messageDigest } };
 }
 
 /** The certificate that the log entry records is the one that the bundle gives. */
