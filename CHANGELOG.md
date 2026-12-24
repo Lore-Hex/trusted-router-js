@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.13.0 (unreleased)
+## 0.13.0
 
 ### Added
 
@@ -24,6 +24,11 @@
   `false` or `0` was dropped without a word, and so was a term that the object inherits.
 - The errors that report `410 batch_expired` for a Pool order say that reading ends 25
   days after `endedAt`. They said 28, which is right for the other sealed batches.
+
+### Internal
+
+- The shared vectors have two Pool jobs that the gateway's own code made. The tests send
+  the stored create, follow the job and verify the end of both.
 
 ## 0.12.0
 
