@@ -3,6 +3,9 @@
 // has accepted, for what the parser does not report: a member given twice, a
 // number that is not spelled as an integer, and where a member's value lies.
 
+// Every whole number that these formats use is at most this one.
+const maxInteger = 2n ** 53n;
+
 /** Parsed JSON, or undefined (which no JSON text gives) when it is not JSON. */
 export function parseJson(text: string): unknown {
   try {
@@ -22,6 +25,8 @@ export interface JsonFacts {
   fraction: boolean;
   /** Each member of the outermost object with the exact text of its value. */
   members: Map<string, string>;
+  /** The text with 0.5 in place of every number that is not spelled as an integer of at most 2^53. */
+  integers: string;
 }
 
 // The closing quotation mark of the string that opens at `start`.
@@ -38,7 +43,8 @@ function stringEnd(text: string, start: number): number {
 
 /** Facts about a text that parseJson has accepted. */
 export function scanJson(text: string): JsonFacts {
-  const facts: JsonFacts = { duplicate: false, fraction: false, members: new Map() };
+  const facts: JsonFacts = { duplicate: false, fraction: false, members: new Map(), integers: "" };
+  let copied = 0;
   // One entry for each open container: an object's names so far, or null for an array.
   const open: (Set<string> | null)[] = [];
   let member: { name: string; start: number } | null = null;
@@ -69,9 +75,28 @@ export function scanJson(text: string): JsonFacts {
     } else if (ch === "-" || (ch >= "0" && ch <= "9")) {
       number.lastIndex = at;
       const found = number.exec(text);
-      if (found?.[1] !== undefined) facts.fraction = true;
-      at += (found?.[0].length ?? 1) - 1;
+      const spelled = found?.[0] ?? ch;
+      const fraction = found?.[1] !== undefined;
+      if (fraction) facts.fraction = true;
+      if (fraction || (spelled.length > 15 && BigInt(spelled) > maxInteger)) {
+        facts.integers += text.slice(copied, at) + "0.5";
+        copied = at + spelled.length;
+      }
+      at += spelled.length - 1;
     }
   }
+  facts.integers += text.slice(copied);
   return facts;
+}
+
+/**
+ * JSON in which a number counts as an integer only when it is spelled as one
+ * and is at most 2^53: any other number is given as 0.5. Undefined when the
+ * text is not JSON, or when `once` is set and an object, at any depth, gives a
+ * member twice. Otherwise the last one counts.
+ */
+export function integerJson(text: string, once: boolean): unknown {
+  if (parseJson(text) === undefined) return undefined;
+  const { duplicate, integers } = scanJson(text);
+  return once && duplicate ? undefined : parseJson(integers);
 }

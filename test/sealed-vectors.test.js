@@ -39,7 +39,7 @@ const files = {
 const notRun = {
   "README.md": "the vectors' documentation",
   "deletion-marker.json": "a stored object that only the gateway reads",
-  "job-file.json": "for the reader of job files, which is not here yet",
+  "job-file.json": "run whole by sealed-job.test.js",
   "sealing-document.json": "for the check of the sealing key, which is not here yet",
   "tool.json": "for the create and the reads, which are not here yet",
   "primitives/hpke-rfc9180.json": "run by sealed-hpke.test.js from its own copy, which must equal it",

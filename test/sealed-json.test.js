@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseJson, scanJson } from "../dist/internal/sealed-json.js";
+import { integerJson, parseJson, scanJson } from "../dist/internal/sealed-json.js";
 
 const facts = (text) => {
   assert.notEqual(parseJson(text), undefined, text);
@@ -32,6 +32,17 @@ test("members, duplicates at any depth and spelled fractions", () => {
   assert.deepEqual(facts('[{"a":1}]').members, {});
 });
 
+test("a number is an integer only when it is spelled as one, and is at most 2^53", () => {
+  for (const [text, value] of [["1", 1], ["-0", -0], ["-7", -7], ["9007199254740992", 2 ** 53], ["0", 0],
+    ["1.0", 0.5], ["1e0", 0.5], ["10E-1", 0.5], ["9007199254740993", 0.5], ["-9007199254740993", -9007199254740992],
+    ["123456789012345678901234567890", 0.5]]) {
+    assert.deepEqual(integerJson(`{"a": ${text} ,"b":[${text}],"c":"${text}"}`, true), { a: value, b: [value], c: text }, text);
+  }
+  assert.equal(integerJson('{"a":1,"a":2}', true), undefined);
+  assert.deepEqual(integerJson('{"a":1,"a":2}', false), { a: 2 });
+  assert.equal(integerJson('{"a":1', false), undefined);
+});
+
 // Texts made at random, each with its facts known from how it was made.
 test("the scan agrees with 3,000 generated texts", () => {
   let state = 20_261_224;
@@ -39,6 +50,9 @@ test("the scan agrees with 3,000 generated texts", () => {
     state = (Math.imul(state, 1_103_515_245) + 12_345) >>> 0;
     return (state >>> 8) % bound;
   };
+  // Around every number that is not spelled as an integer, until the text is made.
+  const mark = "\u0001";
+  const plain = (text) => text.replaceAll(mark, "");
   const pick = (values) => values[next(values.length)];
   const space = () => pick(["", "", "", " ", "\n", "\t \r\n"]);
   const names = ["a", "b", "status", "", "\\", '"', "\u00e9", "{", "}:,[", "__proto__", "1"];
@@ -50,7 +64,7 @@ test("the scan agrees with 3,000 generated texts", () => {
     if (kind === 0) return pick(["true", "false", "null"]);
     if (kind === 1) return spell(pick(names));
     if (kind === 2) return pick(["0", "-0", "17", "-9007199254740993"]);
-    if (kind === 3) { made.fraction = true; return pick(["1.0", "-0.5", "1e3", "2E-7", "0.10e+2"]); }
+    if (kind === 3) { made.fraction = true; return mark + pick(["1.0", "-0.5", "1e3", "2E-7", "0.10e+2"]) + mark; }
     if (kind === 4) return pick(["[]", "{}", "[ ]", "{ }"]);
     if (kind === 5) return "[" + Array.from({ length: 1 + next(3) }, () => space() + value(depth + 1, made) + space()).join(",") + "]";
     const seen = new Set();
@@ -67,11 +81,14 @@ test("the scan agrees with 3,000 generated texts", () => {
   const seen = { duplicate: 0, fraction: 0, members: 0 };
   for (let i = 0; i < 3000; i++) {
     const made = { duplicate: false, fraction: false, members: Object.create(null) };
-    const text = space() + value(0, made) + space();
+    const marked = space() + value(0, made) + space();
+    const text = plain(marked);
     const scanned = scanJson(text);
     assert.notEqual(parseJson(text), undefined, text);
     assert.deepEqual([scanned.duplicate, scanned.fraction], [made.duplicate, made.fraction], text);
-    assert.deepEqual([...scanned.members].sort(), Object.entries(made.members).sort(), text);
+    assert.deepEqual([...scanned.members].sort(),
+      Object.entries(made.members).map(([name, member]) => [name, plain(member)]).sort(), text);
+    assert.equal(scanned.integers, marked.replace(/\u0001[^\u0001]*\u0001/g, "0.5"));
     for (const [name, member] of scanned.members) {
       // The text of a member is the value that the parser gives.
       assert.deepEqual(parseJson(member), Object.getOwnPropertyDescriptor(parseJson(text), name).value, text);

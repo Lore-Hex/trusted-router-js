@@ -1,0 +1,608 @@
+// The job file of a sealed batch: one JSON file, readable by its owner only,
+// that holds everything needed to fetch, check and open the batch's answers. It
+// is the same file in every client of sealed batches.
+//
+// The result key's private half is `private_seed`, 32 bytes in the clear. It is
+// as secret as the answers, and it never goes into an error or a log. A result
+// key that is kept elsewhere is named by `external` instead.
+//
+// The body file beside it holds the exact bytes of the create, so that a create
+// whose outcome is not known can be sent again byte for byte.
+//
+// Both files are created with mode 0600 where the system keeps such modes
+// (Linux, macOS). Windows does not: a file there takes the access rules of its
+// folder. All file operations here are synchronous, so that nothing in this
+// process comes between reading a job file again and replacing it.
+import { Buffer, isUtf8 } from "node:buffer";
+import crypto from "node:crypto";
+import fs, { type BigIntStats } from "node:fs";
+import path from "node:path";
+import { isRecord } from "./records.js";
+import { SealedFormatError, SealedJobFileError } from "./sealed-errors.js";
+import {
+  checkBatchId, checkHex, computeBatchId, decodeBase64, keyId, parseHeader, suiteInfo, type Header, type Json,
+} from "./sealed-formats.js";
+import { integerJson } from "./sealed-json.js";
+import { parseSealingKeyDocument, type KeyEvidence } from "./sealed-evidence.js";
+import { publicFromSeed } from "./sealed-recipient.js";
+import { verifyStoredReceipt, verifyStoredRefusal } from "./sealed-reply.js";
+import { batchView } from "./sealed-results.js";
+
+export const JOB_FILE_VERSION = 1;
+const maxJobFile = 64 * 1024 * 1024;
+
+/** The result key: its private seed, or the name of a key that is kept elsewhere. */
+export interface ResultKeyRecord {
+  suite: string;
+  publicKey: Buffer;
+  privateSeed: Buffer | null;
+  external: string | null;
+}
+
+export interface EpochRef {
+  id: string;
+  resultSigningKey: Buffer;
+  sealNotAfter: number;
+  openNotAfter: number;
+}
+
+/**
+ * What a job made by sealing another job's requests again keeps of that job:
+ * enough to read its batch and check the answer, and nothing of its result key.
+ */
+export interface Replaces {
+  batchId: string;
+  header: Buffer;
+  enc: Buffer;
+  epochId: string;
+  resultSigningKey: Buffer;
+  jobFile: string;
+}
+
+export type JobState = "sealed" | "accepted" | "refused";
+
+export interface JobFile {
+  batchId: string;
+  endpoint: string;
+  model: string;
+  count: number;
+  header: Buffer;
+  enc: Buffer;
+  resultKey: ResultKeyRecord;
+  epoch: EpochRef;
+  keyEvidence: KeyEvidence;
+  state: JobState;
+  /** The name of the body file. */
+  body: string | null;
+  /** The epoch's receipt, in base64. */
+  receipt: string | null;
+  /** The epoch's signed refusal in its one spelling, in base64. */
+  refusal: string | null;
+  replaces: Replaces | null;
+  customIds: string[] | null;
+}
+
+/** The body file's name beside the job file: `x.sealed.json` gives `x.sealed.body`. */
+export function bodyFileName(jobFile: string): string {
+  return path.basename(jobFile).replace(/\.json$/, "") + ".body";
+}
+
+export const bodyPath = (jobFile: string): string => path.join(path.dirname(jobFile), bodyFileName(jobFile));
+
+const refused = (message: string, reason = "job_file_invalid") => new SealedJobFileError(message, reason);
+const mismatch = (message: string) => refused(message, "job_file_mismatch");
+
+// --- writing ------------------------------------------------------------------
+
+export function encodeJobFile(job: JobFile): Buffer {
+  const { resultKey, epoch, keyEvidence, replaces } = job;
+  const b64 = (data: Buffer) => data.toString("base64");
+  const document = {
+    v: JOB_FILE_VERSION, batch_id: job.batchId, endpoint: job.endpoint, model: job.model, count: job.count,
+    header: b64(job.header), enc: b64(job.enc),
+    result_key: {
+      suite: resultKey.suite, public_key: b64(resultKey.publicKey),
+      ...(resultKey.privateSeed === null ? {} : { private_seed: b64(resultKey.privateSeed) }),
+      ...(resultKey.external === null ? {} : { external: resultKey.external }),
+    },
+    epoch: {
+      id: epoch.id, result_signing_key: b64(epoch.resultSigningKey),
+      seal_not_after: epoch.sealNotAfter, open_not_after: epoch.openNotAfter,
+    },
+    key_evidence: {
+      document: b64(keyEvidence.document), att: keyEvidence.att,
+      custody_list: b64(keyEvidence.custodyList), custody_bundle: b64(keyEvidence.custodyBundle),
+    },
+    state: job.state,
+    ...(job.body === null ? {} : { body: job.body }),
+    ...(job.receipt === null ? {} : { receipt: job.receipt }),
+    ...(job.refusal === null ? {} : { refusal: job.refusal }),
+    ...(replaces === null ? {} : {
+      replaces: {
+        batch_id: replaces.batchId, header: b64(replaces.header), enc: b64(replaces.enc),
+        epoch: { id: replaces.epochId, result_signing_key: b64(replaces.resultSigningKey) },
+        job_file: replaces.jobFile,
+      },
+    }),
+    ...(job.customIds === null ? {} : { custom_ids: job.customIds }),
+  };
+  // Every client writes the file in ASCII, with the same escapes.
+  return Buffer.from(JSON.stringify(document).replace(/[\u007f-\uffff]/g,
+    (unit) => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0")), "latin1");
+}
+
+/**
+ * The job file's bytes, read back before they are written: a job that would not
+ * open again as itself is refused here, before anything is written or sent.
+ */
+export function jobFileBytes(job: JobFile): Buffer {
+  const raw = encodeJobFile(job);
+  try {
+    decodeJobFile(raw);
+  } catch (error) {
+    if (!(error instanceof SealedJobFileError)) throw error;
+    throw refused(`the job file would not reopen (${error.message}); it is not written`, error.reason);
+  }
+  return raw;
+}
+
+export const errorCode = (error: unknown): unknown => isRecord(error) ? error.code : undefined;
+
+function removeQuietly(file: string): void {
+  try {
+    fs.unlinkSync(file);
+  } catch {
+    // It is gone already, or it stays under its private name.
+  }
+}
+
+function temporaryName(file: string): string {
+  return path.join(path.dirname(file), `.${path.basename(file)}.${crypto.randomBytes(8).toString("hex")}.tmp`);
+}
+
+function syncDirectory(file: string): void {
+  try {
+    const directory = fs.openSync(path.dirname(file), "r");
+    try {
+      fs.fsyncSync(directory);
+    } finally {
+      fs.closeSync(directory);
+    }
+  } catch {
+    // Not every system can sync a directory.
+  }
+}
+
+const existsAlready = (file: string) =>
+  new SealedJobFileError(`${path.basename(file)} exists already; it is not replaced`, "job_file_exists", file);
+
+// Give a written file its name, which fails if anything is there: a hard link,
+// or, where the file system has none, the name taken first and the written file
+// then put in its place. A file that is there, or appears meanwhile, is never
+// replaced.
+function giveName(temporary: string, file: string): void {
+  try {
+    fs.linkSync(temporary, file);
+    return;
+  } catch (error) {
+    if (errorCode(error) === "EEXIST") throw existsAlready(file);
+  }
+  try {
+    fs.closeSync(fs.openSync(file, "wx", 0o600));
+  } catch (error) {
+    throw errorCode(error) === "EEXIST" ? existsAlready(file) : error;
+  }
+  try {
+    fs.renameSync(temporary, file);
+  } catch (error) {
+    removeQuietly(file);
+    throw error;
+  }
+}
+
+/** A file that must not exist yet, open under a temporary name. */
+export class NewFile {
+  readonly #file: string;
+  readonly #temporary: string;
+  #descriptor: number | null;
+
+  constructor(file: string) {
+    this.#file = file;
+    this.#temporary = temporaryName(file);
+    this.#descriptor = fs.openSync(this.#temporary, "wx", 0o600);
+  }
+
+  /** Write and sync the whole file. It has no name of its own yet. */
+  write(data: Uint8Array): BigIntStats {
+    if (this.#descriptor === null) throw new Error("The new file is closed");
+    fs.writeFileSync(this.#descriptor, data);
+    fs.fsyncSync(this.#descriptor);
+    return fs.fstatSync(this.#descriptor, { bigint: true });
+  }
+
+  /** Give the file its name. It fails if anything is there. */
+  publish(): void {
+    this.#close();
+    giveName(this.#temporary, this.#file);
+    this.discard();
+    syncDirectory(this.#file);
+  }
+
+  /** Put the file in the place of the one that has its name. */
+  replace(): void {
+    this.#close();
+    fs.renameSync(this.#temporary, this.#file);
+    syncDirectory(this.#file);
+  }
+
+  /** Leave nothing under the temporary name. */
+  discard(): void {
+    this.#close();
+    removeQuietly(this.#temporary);
+  }
+
+  #close(): void {
+    if (this.#descriptor === null) return;
+    const descriptor = this.#descriptor;
+    this.#descriptor = null;
+    fs.closeSync(descriptor);
+  }
+}
+
+export function writeNewFile(file: string, data: Uint8Array): void {
+  const created = new NewFile(file);
+  try {
+    created.write(data);
+    created.publish();
+  } finally {
+    created.discard();
+  }
+}
+
+/** Replace a job file, which must still hold the same batch. */
+export function replaceJobFile(file: string, job: JobFile): void {
+  const data = jobFileBytes(job);
+  const written = new NewFile(file);
+  try {
+    written.write(data);
+    readJobFile(file, job.batchId);
+    written.replace();
+  } finally {
+    written.discard();
+  }
+}
+
+export const isOneFile = (first: BigIntStats, second: BigIntStats): boolean =>
+  first.dev === second.dev && first.ino === second.ino;
+const isUnchanged = (first: BigIntStats, second: BigIntStats) =>
+  isOneFile(first, second) && first.size === second.size && first.mtimeNs === second.mtimeNs;
+
+export type FileRead =
+  | { kind: "read"; data: Buffer; info: BigIntStats }
+  | { kind: "missing" | "too_large" | "unfit" };
+
+function readOpened(file: string, named: BigIntStats): FileRead {
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+  // Windows has neither of the last two, and undefined counts as 0 here.
+  const descriptor = fs.openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  try {
+    const info = fs.fstatSync(descriptor, { bigint: true });
+    if (!isUnchanged(named, info)) return { kind: "unfit" };
+    const data = Buffer.alloc(Number(info.size) + 1);
+    let size = 0;
+    for (;;) {
+      const count = fs.readSync(descriptor, data, size, data.length - size, null);
+      size += count;
+      if (count === 0 || size === data.length) break;
+    }
+    if (size !== Number(info.size) || !isUnchanged(info, fs.lstatSync(file, { bigint: true }))) return { kind: "unfit" };
+    return { kind: "read", data: data.subarray(0, size), info };
+  } finally {
+    fs.closeSync(descriptor);
+  }
+}
+
+/**
+ * A regular file of at most `limit` bytes. The name and the open file are both
+ * looked at, so that a change in between cannot select another file.
+ */
+export function readRegularFile(file: string, limit: number): FileRead {
+  try {
+    const named = fs.lstatSync(file, { bigint: true });
+    if (!named.isFile()) return { kind: "unfit" };
+    if (named.size > BigInt(limit)) return { kind: "too_large" };
+    return readOpened(file, named);
+  } catch (error) {
+    return { kind: errorCode(error) === "ENOENT" ? "missing" : "unfit" };
+  }
+}
+
+/**
+ * Remove a file that was checked, and only that one: it is moved to a private
+ * name first, and looked at again there. What arrived at its name meanwhile is
+ * put back. This counts on other writers leaving private temporary files alone.
+ */
+export function removeCheckedFile(file: string, checked: BigIntStats): void {
+  if (!isUnchanged(checked, fs.lstatSync(file, { bigint: true }))) return;
+  const temporary = temporaryName(file);
+  fs.closeSync(fs.openSync(temporary, "wx", 0o600));
+  try {
+    fs.renameSync(file, temporary);
+  } catch (error) {
+    removeQuietly(temporary);
+    throw error;
+  }
+  const moved = fs.lstatSync(temporary, { bigint: true });
+  if (!isUnchanged(checked, moved)) {
+    try {
+      // A hard link to a symbolic link can follow it, so a link is made anew.
+      if (moved.isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(temporary), file);
+      else fs.linkSync(temporary, file);
+    } catch {
+      throw new SealedJobFileError(
+        `the stored body changed during cleanup. The moved file is ${path.basename(temporary)}`,
+        "body_changed", temporary);
+    }
+  }
+  removeQuietly(temporary);
+  syncDirectory(file);
+}
+
+// --- reading ------------------------------------------------------------------------
+
+function objectOf(value: unknown, what: string, required: readonly string[], optional: readonly string[] = []): Json {
+  if (!isRecord(value)) throw refused(`${what} must be an object`);
+  if (required.some((name) => !Object.hasOwn(value, name))
+      || Object.keys(value).some((name) => !required.includes(name) && !optional.includes(name))) {
+    throw refused(`${what} must hold ${required.join(", ")}`
+      + (optional.length > 0 ? ` and may hold ${optional.join(", ")}` : ""));
+  }
+  return value;
+}
+
+function textOf(value: unknown, what: string): string {
+  if (typeof value !== "string" || !value) throw refused(`${what} must be a non-empty string`);
+  return value;
+}
+
+function wholeOf(value: unknown, what: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) throw refused(`${what} must be a whole number`);
+  return value;
+}
+
+function bytesOf(value: unknown, what: string, size: number | null = null): Buffer {
+  let decoded: Buffer;
+  try {
+    decoded = decodeBase64(value, what);
+  } catch {
+    throw refused(`${what} must be standard base64`);
+  }
+  if (size !== null && decoded.length !== size) throw refused(`${what} must be ${size} bytes`);
+  return decoded;
+}
+
+function hexOf(value: unknown, what: string): string {
+  try {
+    return checkHex(value, what, 32);
+  } catch {
+    throw refused(`${what} must be 32 lowercase hex digits`);
+  }
+}
+
+function bareName(value: unknown, what: string): string {
+  if (typeof value !== "string" || !value || value === "." || value === ".." || /[/\\\0]/.test(value)) {
+    throw refused(`${what} must be a bare file name beside the job file`);
+  }
+  return value;
+}
+
+/**
+ * A job file, checked to hold together: the id is the hash of the header and
+ * `enc`; the endpoint, model, count and result key are the header's; the seed
+ * gives the public half; the epoch and the header's sealing key agree with the
+ * document in `key_evidence`; the state agrees with `body`, `receipt` and
+ * `refusal`, whose signatures verify; `replaces` names another batch. As in
+ * ordinary JSON, the last of a repeated member counts.
+ */
+export function decodeJobFile(raw: Buffer): JobFile {
+  if (raw.length > maxJobFile) throw refused("the job file is too large");
+  const document = isUtf8(raw) ? integerJson(raw.toString("utf8"), false) : undefined;
+  if (document === undefined) throw refused("the job file is not JSON");
+  if (!isRecord(document)) throw refused("the job file must be an object");
+  if (Object.hasOwn(document, "v") && document.v !== JOB_FILE_VERSION) {
+    const { v } = document;
+    throw refused(typeof v === "number" && Number.isInteger(v) && v > JOB_FILE_VERSION
+      ? `this job file is version ${v}, newer than this library's version ${JOB_FILE_VERSION}`
+      : `this library reads job files of version ${JOB_FILE_VERSION}`, "job_file_version");
+  }
+  const top = objectOf(document, "the job file",
+    ["v", "batch_id", "endpoint", "model", "count", "header", "enc", "result_key", "epoch", "key_evidence", "state"],
+    ["body", "receipt", "refusal", "replaces", "custom_ids"]);
+  const header = bytesOf(top.header, "header");
+  const enc = bytesOf(top.enc, "enc");
+  let parsed: Header;
+  let batchId: string;
+  try {
+    parsed = parseHeader(header);
+    batchId = computeBatchId(header, enc);
+  } catch (error) {
+    throw refused(`the header or enc is not a sealed batch's: ${error instanceof SealedFormatError ? error.reason : ""}`);
+  }
+  if (typeof top.batch_id !== "string") throw refused("batch_id must be a string");
+  if (top.batch_id !== batchId) throw mismatch("batch_id is not the hash of the header and enc");
+  const { endpoint, model, count } = top;
+  if (typeof endpoint !== "string" || typeof model !== "string" || !Number.isInteger(count)) {
+    throw refused("endpoint, model and count must be strings and a whole number");
+  }
+  if (endpoint !== parsed.endpoint || model !== parsed.model || count !== parsed.count) {
+    throw mismatch("the endpoint, model or count is not the header's");
+  }
+  const resultKey = resultKeyOf(top.result_key);
+  if (resultKey.suite !== parsed.resultSuite || !resultKey.publicKey.equals(parsed.resultPublic)) {
+    throw mismatch("the result key is not the header's");
+  }
+  const held = objectOf(top.epoch, "epoch", ["id", "result_signing_key", "seal_not_after", "open_not_after"]);
+  const epoch: EpochRef = {
+    id: hexOf(held.id, "epoch.id"),
+    resultSigningKey: bytesOf(held.result_signing_key, "epoch.result_signing_key", 32),
+    sealNotAfter: wholeOf(held.seal_not_after, "epoch.seal_not_after"),
+    openNotAfter: wholeOf(held.open_not_after, "epoch.open_not_after"),
+  };
+  const kept = objectOf(top.key_evidence, "key_evidence", ["document", "att", "custody_list", "custody_bundle"]);
+  const keyEvidence: KeyEvidence = {
+    document: bytesOf(kept.document, "key_evidence.document"), att: textOf(kept.att, "key_evidence.att"),
+    custodyList: bytesOf(kept.custody_list, "key_evidence.custody_list"),
+    custodyBundle: bytesOf(kept.custody_bundle, "key_evidence.custody_bundle"),
+  };
+  checkEpoch(epoch, parsed, keyEvidence);
+  const { state } = top;
+  if (state !== "sealed" && state !== "accepted" && state !== "refused") {
+    throw refused("state must be sealed, accepted or refused");
+  }
+  const has = (name: string) => Object.hasOwn(top, name);
+  const proofs: Proofs = {
+    state,
+    body: has("body") ? bareName(top.body, "body") : null,
+    receipt: has("receipt") ? bytesOf(top.receipt, "receipt", 64).toString("base64") : null,
+    refusal: has("refusal") ? bytesOf(top.refusal, "refusal").toString("base64") : null,
+  };
+  checkState(proofs, { header, enc, epoch });
+  let customIds: string[] | null = null;
+  if (has("custom_ids")) {
+    const ids: unknown[] = Array.isArray(top.custom_ids) ? top.custom_ids : [];
+    customIds = ids.filter((id) => typeof id === "string");
+    if (customIds.length !== parsed.count || ids.length !== parsed.count) {
+      throw refused("custom_ids must be one string for each request");
+    }
+  }
+  return {
+    batchId, endpoint, model, count: parsed.count, header, enc, resultKey, epoch, keyEvidence, ...proofs,
+    replaces: has("replaces") ? replacesOf(top.replaces, batchId) : null, customIds,
+  };
+}
+
+function checkEpoch(epoch: EpochRef, parsed: Header, evidence: KeyEvidence): void {
+  let epochs;
+  try {
+    ({ epochs } = parseSealingKeyDocument(evidence.document));
+  } catch {
+    throw refused("key_evidence.document is not a sealing-key document");
+  }
+  const named = epochs.find(({ epochId }) => epochId === epoch.id);
+  if (!named) throw mismatch("epoch is not named in key_evidence.document");
+  if (!named.resultSigningKey.equals(epoch.resultSigningKey)) {
+    throw mismatch("epoch.result_signing_key is not key_evidence.document's");
+  }
+  if (named.sealNotAfter !== epoch.sealNotAfter || named.openNotAfter !== epoch.openNotAfter) {
+    throw mismatch("epoch times are not key_evidence.document's");
+  }
+  const keys = named.keys.filter((key) => key.suite === parsed.suite && key.keyId === parsed.keyId);
+  if (keys.length === 0) throw mismatch("the header's sealing key is not in the epoch");
+  if (keys.some(({ suite, publicKey }) => publicKey.length !== suiteInfo(suite).public
+      || keyId(suite, publicKey) !== parsed.keyId)) {
+    throw mismatch("the epoch's sealing key does not match its key_id");
+  }
+}
+
+type Proofs = Pick<JobFile, "state" | "body" | "receipt" | "refusal">;
+
+function checkState({ state, body, receipt, refusal }: Proofs,
+                    { header, enc, epoch }: Pick<JobFile, "header" | "enc" | "epoch">): void {
+  const view = batchView({ header, enc, epoch: epoch.id, signingPublic: epoch.resultSigningKey });
+  switch (state) {
+    case "sealed":
+      if (body === null || receipt !== null || refusal !== null) {
+        throw refused("a sealed job file must hold body and neither receipt nor refusal");
+      }
+      return;
+    case "accepted":
+      if (body !== null || refusal !== null) throw refused("an accepted job file must not hold body or refusal");
+      if (receipt === null) return;
+      try {
+        verifyStoredReceipt(view, receipt);
+      } catch {
+        throw refused("receipt does not verify");
+      }
+      return;
+    case "refused":
+      if (body === null || refusal === null || receipt !== null) {
+        throw refused("a refused job file must hold body and refusal, and no receipt");
+      }
+      try {
+        verifyStoredRefusal(view, refusal);
+      } catch (error) {
+        if (error instanceof SealedFormatError && error.reason === "refusal_epoch") {
+          throw mismatch("refusal names another epoch");
+        }
+        throw refused("refusal is not a valid signed refusal for this batch in its one spelling");
+      }
+  }
+}
+
+function resultKeyOf(value: unknown): ResultKeyRecord {
+  const held = objectOf(value, "result_key", ["suite", "public_key"], ["private_seed", "external"]);
+  let size: number;
+  try {
+    size = suiteInfo(held.suite).public;
+  } catch {
+    throw refused("result_key.suite is not a suite of sealed batches");
+  }
+  const record = { suite: String(held.suite), publicKey: bytesOf(held.public_key, "result_key.public_key", size) };
+  if (Object.hasOwn(held, "private_seed") === Object.hasOwn(held, "external")) {
+    throw refused("result_key holds exactly one of private_seed and external");
+  }
+  if (Object.hasOwn(held, "external")) {
+    return { ...record, privateSeed: null, external: textOf(held.external, "result_key.external") };
+  }
+  const privateSeed = bytesOf(held.private_seed, "result_key.private_seed", 32);
+  if (!publicFromSeed(record.suite, privateSeed).equals(record.publicKey)) {
+    throw refused("the job file's private_seed does not give its public_key; the file is refused",
+      "job_file_seed_mismatch");
+  }
+  return { ...record, privateSeed, external: null };
+}
+
+function replacesOf(value: unknown, current: string): Replaces {
+  const held = objectOf(value, "replaces", ["batch_id", "header", "enc", "epoch", "job_file"]);
+  const header = bytesOf(held.header, "replaces.header");
+  const enc = bytesOf(held.enc, "replaces.enc");
+  let batchId: string;
+  try {
+    batchId = computeBatchId(header, enc);
+    checkBatchId(held.batch_id);
+  } catch {
+    throw refused("replaces does not hold a sealed batch's header and enc");
+  }
+  if (held.batch_id !== batchId) throw mismatch("replaces.batch_id is not the hash of its header and enc");
+  if (batchId === current) throw mismatch("replaces must not name this batch itself");
+  const epoch = objectOf(held.epoch, "replaces.epoch", ["id", "result_signing_key"]);
+  return {
+    batchId, header, enc, epochId: hexOf(epoch.id, "replaces.epoch.id"),
+    resultSigningKey: bytesOf(epoch.result_signing_key, "replaces.epoch.result_signing_key", 32),
+    jobFile: textOf(held.job_file, "replaces.job_file"),
+  };
+}
+
+/** The job file at `file`, which with `expected` must still hold that batch. */
+export function readJobFile(file: string, expected: string | null = null): JobFile {
+  const name = path.basename(file);
+  const read = readRegularFile(file, maxJobFile);
+  if (read.kind !== "read") {
+    if (read.kind === "missing") throw new SealedJobFileError(`no job file at ${name}`, "job_file_missing", file);
+    throw new SealedJobFileError(read.kind === "too_large" ? "the job file is too large"
+      : "the job file must be a readable regular file that stays in place", "job_file_invalid", file);
+  }
+  try {
+    const job = decodeJobFile(read.data);
+    if (expected !== null && job.batchId !== expected) {
+      throw refused(`${name} now holds another batch`, "job_file_changed");
+    }
+    if (job.body !== null && job.body !== bodyFileName(file)) {
+      throw refused("the stored body must have this job file's companion name");
+    }
+    return job;
+  } catch (error) {
+    if (error instanceof SealedJobFileError) throw new SealedJobFileError(error.message, error.reason, file);
+    throw error;
+  }
+}
