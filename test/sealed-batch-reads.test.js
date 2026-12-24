@@ -14,6 +14,7 @@ import { signingPair } from "./support/sealed-evidence.js";
 import { meanwhile } from "./support/sealed-files.js";
 import { lost, orders, refusal, refuse, reply, world } from "./support/sealed-gateway.js";
 import { vectors, XWING } from "./support/sealed-vectors.js";
+import { SealedBatchReadError, SealedFormatError } from "../dist/internal/sealed-errors.js";
 import { SUITE_X25519 } from "../dist/internal/sealed-formats.js";
 
 const other = signingPair();
@@ -415,6 +416,26 @@ test("an abort while an answer is opened gives nothing of it", async (t) => {
     return createDecipheriv(...given_);
   });
   await assert.rejects(job.results({ signal: stop.signal }).next(), (error) => error === reason);
+});
+
+test("a reason that is an error of this library's own comes out as it is", async (t) => {
+  const reason = new SealedFormatError("unit");
+  const stop = new AbortController();
+  const resultKey = keptElsewhere(() => { stop.abort(reason); return new Promise(() => {}); });
+  const { job } = await given(t, { more: { resultKey }, ended: true });
+  await assert.rejects(job.results({ signal: stop.signal }).next(), (error) => error === reason);
+});
+
+test("such a reason gets no report on a batch that the job replaces", async (t) => {
+  const { gateway, create, file } = await given(t, { known: false });
+  const job = await create({ jobFile: file("second.json"), replaces: file() });
+  for (const reason of [new SealedFormatError("unit"), new SealedBatchReadError("unit", "unit", "unit")]) {
+    const stop = new AbortController();
+    const { message } = reason;
+    gateway.readAnswers.push(() => { stop.abort(reason); return refuse(404, "not_found"); });
+    await assert.rejects(job.refresh({ signal: stop.signal }), (error) => error === reason);
+    assert.deepEqual([reason.message, reason.replaced], [message, null]);
+  }
 });
 
 test("a job that has not ended has no results yet", async (t) => {

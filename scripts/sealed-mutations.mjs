@@ -425,6 +425,7 @@ group(engine, "sealed-batches", [
   ["the first attempt alone settles an unknown field", "after a lost answer, a gateway that does not know the seal block", "throw notTaken(file, first);", "throw notTaken(file, true);"],
   ["the field that is not known", "a 400 about another field does not say", 'memberOf(error, "param") === "seal" && ', ""],
   ["the code of a field that is not known", "a 400 about another code does not say", 'code === "bad_request" && sealIsUnknown(reply)', "true"],
+  ["a reason that is an error of a detail", "an abort ends the wait for a result key that is kept elsewhere", "    call.signal?.throwIfAborted(); // the caller's reason can be an error of this kind too\n", ""],
   ["the size of a 400", "a 400 over its limit is not read for a code", "body.length > MAX_REJECTED_ANSWER_BYTES"],
   ["a signed refusal looks for the batch", "after a signed refusal, a receipt found by the id", "        if (found) return accept(place, job, found.receipt);\n        const { refusal }", "        const { refusal }"],
   ["an acceptance that is saved while a refusal is written", "an acceptance that another program saves while a refusal is written", 'current.state === "accepted" ? null : { ...current, state: "refused", refusal, receipt: null }', '({ ...current, state: "refused", refusal, receipt: null })'],
@@ -452,7 +453,8 @@ group(engine, "sealed-batch-reads", [
   ["the clock before another read", "reading the job file again before a read takes", "      inTime = machine.elapsed() <= deadline;\n", ""],
   ["the gateway's hint for the next read", "wait pauses for as long as the gateway says", "pauseFor(status.retryAfter, pause)", "pause"],
   ["an abort between two results", "an abort between two results ends the iteration", "    call.signal?.throwIfAborted(); // since the answer before was given\n", ""],
-  ["an abort while an answer is opened", "an abort while an answer is opened gives nothing of it", "    call.signal?.throwIfAborted(); // while this one was opened\n", ""],
+  ["an abort while an answer is opened", "an abort while an answer is opened gives nothing of it", "      call.signal?.throwIfAborted(); // while this one was opened, whatever came of it\n", ""],
+  ["a reason that is an error of an answer", "a reason that is an error of this library's own", "    } finally {\n      call.signal?.throwIfAborted(); // while this one was opened, whatever came of it\n    }\n", "      call.signal?.throwIfAborted();\n    } finally {}\n"],
   ["the folder of a replaced job's file", "the replaced batch's job file is looked for", "path.dirname(place.file) + path.sep + jobFile", "path.join(path.dirname(place.file), jobFile)"],
   ["the caller's own copy of a report", "a report is the caller's own copy", "return { ...report, jobFileFound };", "return Object.assign(report, { jobFileFound });"],
 ]);

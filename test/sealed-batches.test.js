@@ -9,6 +9,7 @@ import { basename, join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
+import { SealedFormatError, SealedJobFileError } from "../dist/internal/sealed-errors.js";
 import { SUITE_X25519 } from "../dist/internal/sealed-formats.js";
 import { generateX25519, x25519Public } from "../dist/internal/sealed-hpke.js";
 import { signingPair } from "./support/sealed-evidence.js";
@@ -881,20 +882,21 @@ test("a request that is not valid is named by the detail that the gateway sealed
   assert.deepEqual([stored().state, existsSync(body())], ["sealed", true]);
 });
 
-test("an abort ends the wait for a result key that is kept elsewhere", async (t) => {
-  const { gateway, create, stored } = world(t);
-  const stop = new AbortController();
-  const reason = new Error("unit: enough");
-  const resultKey = {
-    suite: SUITE_X25519, publicKey: x25519Public(generateX25519()), name: "unit",
-    decapsulate: () => {
-      stop.abort(reason);
-      return new Promise(() => {});
-    },
-  };
-  gateway.createAnswers.push((request) => gateway.detail(request, detail));
-  await assert.rejects(create({ resultKey, signal: stop.signal }), (error) => error === reason);
-  assert.equal(stored().state, "sealed");
+test("an abort ends the wait for a result key that is kept elsewhere, with any reason", async (t) => {
+  for (const reason of [new Error("unit: enough"), new SealedFormatError("unit"), new SealedJobFileError("unit", "unit")]) {
+    const { gateway, create, stored } = world(t);
+    const stop = new AbortController();
+    const resultKey = {
+      suite: SUITE_X25519, publicKey: x25519Public(generateX25519()), name: "unit",
+      decapsulate: () => {
+        stop.abort(reason);
+        return new Promise(() => {});
+      },
+    };
+    gateway.createAnswers.push((request) => gateway.detail(request, detail));
+    await assert.rejects(create({ resultKey, signal: stop.signal }), (error) => error === reason);
+    assert.equal(stored().state, "sealed");
+  }
 });
 
 for (const [name, answer, why] of [

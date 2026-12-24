@@ -695,6 +695,7 @@ async function rejected(call: SealedCall, reply: Reply, view: BatchView, job: Jo
     return new SealedRequestRejectedError(`request ${detail.index} is not valid (${detail.rule}): ${detail.message}`,
       detail, file);
   } catch (error) {
+    call.signal?.throwIfAborted(); // the caller's reason can be an error of this kind too
     if (!(error instanceof SealedFormatError || error instanceof SealedJobFileError)) throw error;
     return new SealedCreateError("the gateway said a request was not valid, and its answer could not be checked "
       + `(${error.reason}). The library stops and does not seal again.`, "detail_unverified", "unchecked", file, 400);
@@ -950,8 +951,12 @@ async function* results(call: SealedCall, place: JobPlace, id: string): AsyncGen
   const open = openerOf(readJobFile(place, id), call);
   for (const answer of answers) {
     call.signal?.throwIfAborted(); // since the answer before was given
-    const plaintext = await openAnswer(answer, view, open);
-    call.signal?.throwIfAborted(); // while this one was opened
+    let plaintext: Buffer;
+    try {
+      plaintext = await openAnswer(answer, view, open);
+    } finally {
+      call.signal?.throwIfAborted(); // while this one was opened, whatever came of it
+    }
     const item = isUtf8(plaintext) ? parseJson(plaintext.toString("utf8")) : null;
     const customId = memberOf(item, "custom_id");
     yield {
