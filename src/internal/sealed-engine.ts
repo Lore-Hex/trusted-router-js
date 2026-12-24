@@ -412,7 +412,7 @@ export async function create(call: SealedCall, place: JobPlace, batch: NewBatch)
     if (!holds(place.file, encoded)) removeBody(place.body, job, original);
     throw error;
   }
-  requireSynced(unsynced ?? syncFolder(place.file), place, "Nothing was sent");
+  requireSynced(unsynced ?? syncFolder(place.file), place, "The batch was not sent");
   const stored = ownedBody(place.body, job, sha256(body));
   if (stored === null) throw new SealedJobFileError("the body just sealed is gone", "body_missing", place.body);
   if (!isOneFile(original, stored.info)) {
@@ -425,7 +425,7 @@ export async function create(call: SealedCall, place: JobPlace, batch: NewBatch)
 }
 
 /**
- * Nothing is sent while a crash could still take the job's files away: the job
+ * No batch is sent while a crash could still take the job's files away: the job
  * file alone opens what comes back. `failure` is what syncing their folder gave.
  */
 function requireSynced(failure: unknown, { given }: JobPlace, sent: string): void {
@@ -582,9 +582,9 @@ function sameKey({ apiKey, apiKeyNow }: SealedCall, { given: file }: JobPlace, a
   const reason = "api_key_changed";
   switch (at) {
     case "first":
-      throw new SealedCreateError("the client's API key changed during the create, before the body was first sent: "
-        + "nothing was sent. The job file and the stored body are kept: create({ jobFile }) on a client that holds the "
-        + "key they were sealed for sends the same bytes", reason, "stopped", file);
+      throw new SealedCreateError("the client's API key changed during the create, and the batch was not sent. The "
+        + "job file and the stored body are kept: create({ jobFile }) on a client that holds the key they were sealed "
+        + "for sends the same bytes", reason, "stopped", file);
     case "body_missing":
       throw new SealedCreateUncertainError("the client's API key changed before the batch could be read. The stored "
         + "body is gone and the batch may exist. Keep the job file and refresh it with the original API key to look for "

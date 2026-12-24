@@ -131,8 +131,9 @@ export interface SealedBatchCallOptions {
   timeout?: number;
   /**
    * Ends the call, whatever it waits for: the promise is rejected with the
-   * signal's reason, and the library sends nothing after that. What a request
-   * under way, or your own result key, gives then is dropped. A batch whose
+   * signal's reason, and the library sends nothing more for it. (An update of the
+   * Sigstore root that is under way goes on, since all calls share it.) What a
+   * request under way, or your own result key, gives then is dropped. A batch whose
    * create had gone out may exist, and files that are written stay as they are.
    */
   signal?: AbortSignal;
@@ -449,7 +450,7 @@ export class Batches {
    * writes the job file and the sealed body beside it (its name with `.body`),
    * sends the create, checks the signed receipt, marks the job file accepted and
    * removes the stored body. If a check of the key fails (`SealingKeyError`),
-   * nothing is sealed or sent, and no file is left.
+   * nothing is sealed, no batch is sent, and no file is left.
    *
    * A create whose outcome is not known is sent again, the same bytes, while
    * `timeout` allows (300 seconds unless you give one). After that

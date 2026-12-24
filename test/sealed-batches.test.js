@@ -572,11 +572,11 @@ test("an empty file that may have held a job is not said to be of a batch that w
 });
 
 for (const [name, second] of [["the body", false], ["the job file", true]]) {
-  test(`when ${name} has its name and the folder cannot be synced, nothing is sent and the job stays`, async (t) => {
+  test(`when ${name} has its name and the folder cannot be synced, the batch is not sent and the job stays`, async (t) => {
     const { gateway, create, client, dir, file, stored } = world(t);
     const failing = folderFails(t, "EIO", () => existsSync(file()) === second);
     await assert.rejects(create(), refusal("SealedCreateError", "folder_not_synced",
-      { outcome: "stopped", jobFile: file(), statusCode: null }, /could not be synced \(EIO\).* Nothing was sent\. .*create\(\{ jobFile \}\) sends/));
+      { outcome: "stopped", jobFile: file(), statusCode: null }, /could not be synced \(EIO\).* The batch was not sent\. .*create\(\{ jobFile \}\) sends/));
     assert.deepEqual([gateway.asked, readdirSync(dir), stored().state], [[keyPath], ["orders.sealed.body", "orders.sealed.json"], "sealed"]);
     failing.mock.restore();
     assert.equal(await (await client.batches.create({ jobFile: file() })).state(), "accepted");
@@ -1122,14 +1122,14 @@ for (const [name, reason, change] of [
 
 // --- the client's key changes --------------------------------------------------------------------
 
-test("a create whose key changes before the first send sends nothing", async (t) => {
+test("a create whose key changes before the first send does not send its batch", async (t) => {
   const { gateway, create, client, file, stored, body } = world(t);
   gateway.keyAnswers.push(() => {
     client.apiKey = "unit-other";
     return new Response(gateway.epoch.answer());
   });
   await assert.rejects(create(), refusal("SealedCreateError", "api_key_changed",
-    { outcome: "stopped", jobFile: file() }, /before the body was first sent: nothing was sent/));
+    { outcome: "stopped", jobFile: file() }, /the client's API key changed during the create, and the batch was not sent\./));
   assert.deepEqual([gateway.asked, stored().state, existsSync(body())], [[keyPath], "sealed", true]);
 });
 

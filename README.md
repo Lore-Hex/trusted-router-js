@@ -629,11 +629,13 @@ Let one program at a time work on a job file. Each change is made to what the fi
 says at that moment, so an acceptance or a receipt that another program saved is
 kept, but nothing locks the file.
 
-Before its first request `create` syncs the folder of the files to its disk. If that
-fails, it sends nothing (`folder_not_synced`). Once a request has gone out, a failed
-sync ends nothing: the answer is written to the job file as always, and a crash
-could at most bring back the earlier file, which says less and nothing that is
-wrong. Where the system has no such sync, as on Windows, `create` goes on.
+Before it sends the batch, `create` syncs the folder of the files to its disk. If
+that fails, the call does not send the batch (`folder_not_synced`). The anonymous
+requests for the sealing key and its evidence can have gone out by then. Once the
+batch has been sent, a failed sync ends nothing: the answer is written to the job
+file as always, and a crash could at most bring back the earlier file, which says
+less and nothing that is wrong. Where the system has no such sync, as on Windows,
+`create` goes on.
 
 A file system without hard links can be left with an empty file at one of the two
 names, when a process ends while its `create` puts the files in place. Every call
@@ -668,8 +670,9 @@ say otherwise. The first attempt is always made, and one under way is not cut sh
 The library never seals the same requests a second time by itself. If the outcome
 stays unknown, `SealedCreateUncertainError` says that **the batch may exist**, and
 both files stay. `signal` ends a call at once, whatever it waits for, with its own
-reason, and the library sends nothing after that. A create that had gone out by then
-may exist too, and its files stay. Then
+reason, and the library sends nothing more for it. (An update of the Sigstore root
+that is under way goes on, since all calls share it.) A create that had gone out by
+then may exist too, and its files stay. Then
 
 - `create({ jobFile })` alone sends the stored body again,
 - `refresh()` of the opened job looks for the batch, or

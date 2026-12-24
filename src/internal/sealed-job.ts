@@ -247,9 +247,9 @@ const existsAlready = (file: string) =>
 
 /**
  * For an empty file at one of the two names. A create that ended early can leave
- * one (see `giveName`), and then it had sent nothing. A copy that broke off, or a
- * full disk, can leave one of a job that exists. The file does not say which, so
- * the caller is told both.
+ * one (see `giveName`), and then its batch had not been sent. A copy that broke
+ * off, or a full disk, can leave one of a job that exists. The file does not say
+ * which, so the caller is told both.
  */
 export function emptyFile(empty: string, { given, file, body }: JobPlace): SealedJobFileError {
   return new SealedJobFileError(`${path.basename(empty)} is empty, and nothing in it says why. If a new batch was being `
