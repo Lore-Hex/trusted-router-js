@@ -6,6 +6,7 @@ import { Buffer, isUtf8 } from "node:buffer";
 import crypto from "node:crypto";
 import fs, { type BigIntStats } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   ExternalResultKey, NoAnswer, OpenedBatch, RawAnswer, SealedBatchResult, SealedBatchState, SealedBatchStatus,
   SealedBatchSummary, SealedCall, SealedRequest,
@@ -125,6 +126,13 @@ async function ask(call: SealedCall, request: SealedRequest): Promise<Reply> {
 }
 
 // --- the job as the client holds it ------------------------------------------------------
+
+/** A job file's path as it is given: `replaces` records it so. */
+export function pathOf(file: string | URL): string {
+  if (file instanceof URL) return fileURLToPath(file);
+  if (typeof file !== "string" || !file) throw new TypeError("a job file is named by a path or a file URL");
+  return file;
+}
 
 const viewOf = ({ header, enc, epoch }: JobFile): BatchView =>
   batchView({ header, enc, epoch: epoch.id, signingPublic: epoch.resultSigningKey });

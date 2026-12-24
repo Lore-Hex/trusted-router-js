@@ -284,6 +284,9 @@ function requestInit(client: TrustedRouter, request: SealedRequest): RequestInit
 async function send(client: TrustedRouter, request: SealedRequest, signal: AbortSignal | null): Promise<RawAnswer | NoAnswer> {
   const { path, model, anonymous, limit = Infinity } = request;
   const url = hostRoot(client) + path;
+  // A name or a password in the URL could take the place of the batch's owner.
+  const { username, password } = new URL(url);
+  if (username || password) return { failure: "a URL with user information" };
   if (!anonymous) requirePolicy(client, { model });
   const init: RequestInit = { ...requestInit(client, request), ...(signal ? { signal } : {}) };
   try {
@@ -304,14 +307,6 @@ async function send(client: TrustedRouter, request: SealedRequest, signal: Abort
 }
 
 // --- the public surface -----------------------------------------------------------------
-
-type Given = string | URL;
-
-async function pathOf(file: Given): Promise<string> {
-  if (file instanceof URL) return (await import("node:url")).fileURLToPath(file);
-  if (typeof file !== "string" || !file) throw new TypeError("a job file is named by a path or a file URL");
-  return file;
-}
 
 function callOf(client: TrustedRouter, { timeout, signal }: SealedBatchCallOptions, usual: number,
                 resultKey: ExternalResultKey | undefined): SealedCall {
@@ -428,13 +423,13 @@ export class Batches {
   async create(options: StoredSealedBatch & Partial<NewSealedBatch>): Promise<SealedBatchJob> {
     const { endpoint, model, requests, pool, keepCustomIds, replaces, resultKey } = options;
     const call = callOf(this.#client, options, createTimeout, resultKey);
-    const file = await pathOf(options.jobFile);
     const engine = await sealedEngine();
+    const file = engine.pathOf(options.jobFile);
     let created;
     if (endpoint != null && model != null && requests != null) {
       created = await engine.create(call, file, {
         endpoint, model, requests, pool: pool ? { ...pool } : null, keepCustomIds: keepCustomIds ?? true,
-        replaces: replaces == null ? null : await pathOf(replaces),
+        replaces: replaces == null ? null : engine.pathOf(replaces),
       });
     } else if (endpoint != null || model != null || requests != null) {
       throw new TypeError("a new sealed batch needs endpoint, model and requests; to send a stored body again, pass "
@@ -452,8 +447,9 @@ export class Batches {
 
   /** Open a job file, which is checked to hold together. No network. */
   async open(jobFile: string | URL, { resultKey }: Pick<StoredSealedBatch, "resultKey"> = {}): Promise<SealedBatchJob> {
-    const file = await pathOf(jobFile);
-    return new SealedBatchJob(this.#client, file, (await sealedEngine()).openJob(file), resultKey);
+    const engine = await sealedEngine();
+    const file = engine.pathOf(jobFile);
+    return new SealedBatchJob(this.#client, file, engine.openJob(file), resultKey);
   }
 
   /** Make an unsealed batch: no job file and no seal. Gives the batch object. */

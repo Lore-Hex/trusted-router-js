@@ -146,6 +146,12 @@ test("nothing of a refused key answer's body is read", async (t) => {
   assert.ok(cancelled);
 });
 
+test("a URL with user information is asked nothing", async (t) => {
+  const made = world(t, { baseUrl: "https://unit:unit@gateway.test/v1" });
+  await nothingMade(made, refusal("SealingKeyError", "sealing_key_unavailable", { step: 1 }, /a URL with user information/));
+  assert.deepEqual(made.gateway.asked, []);
+});
+
 test("a check that cannot be made here refuses before anything is fetched", async (t) => {
   const made = world(t);
   const { machine } = await import("../dist/internal/sealed-engine.js");
