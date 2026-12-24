@@ -819,10 +819,12 @@ request:
   charge can then be given back (below).
 - `failed`: the gateway recorded a refusal. With too little credit, which `create` does
   not check, the error is `pool_insufficient_balance` for every request. Any other
-  refusal, because of a spend limit of the key for example, has its own code there. If
-  the gateway first records that the time to place the order is over (one hour from the
-  create, or `finish_within` if that is shorter), the job ends as `expired`. Neither
-  costs anything.
+  refusal that it records has its own code there: `key_limit_exceeded`, say, when the
+  hold (below) is above what is left of the key's total spend limit. If the gateway
+  first records that the time to place the order is over (one hour from the create, or
+  `finish_within` if that is shorter), the job ends as `expired`. A hold above what is
+  left of a daily, weekly or monthly limit of the key usually ends it that way too, and
+  then no error names the limit. None of this costs anything.
 
 An order runs for at most `finish_within` and 25 hours, counted from the create. The
 summary normally comes right after the order's end, and later if the gateway was
