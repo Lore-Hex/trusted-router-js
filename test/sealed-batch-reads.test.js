@@ -13,6 +13,7 @@ import { decapsulateX25519, generateX25519, x25519Public } from "../dist/interna
 import { signingPair } from "./support/sealed-evidence.js";
 import { meanwhile } from "./support/sealed-files.js";
 import { lost, orders, refusal, refuse, reply, world } from "./support/sealed-gateway.js";
+import { vectors, XWING } from "./support/sealed-vectors.js";
 import { SUITE_X25519 } from "../dist/internal/sealed-formats.js";
 
 const other = signingPair();
@@ -449,6 +450,29 @@ test("a result key kept elsewhere never reaches the job file, and opens the answ
     refusal("SealedJobFileError", "result_key_missing", {}, /kept elsewhere \(unit hsm slot 1\); pass it as resultKey/));
   const again = await client.batches.open(file(), { resultKey });
   assert.equal((await all(again.results())).length, 3);
+});
+
+test("a job whose X-Wing key is kept elsewhere is followed and verified here, and its answers do not open", async (t) => {
+  const { gateway, client, file } = world(t);
+  const { read_response_json: read } = vectors("answers.json").cases.find(({ name }) => name === "managed-xwing");
+  const put = (name) => {
+    writeFileSync(file(name), vectors("job-file.json").cases.find(({ variant }) => variant === name).job_file_json);
+    return file(name);
+  };
+  gateway.readAnswers.push(...Array(3).fill(() => reply(200, read)));
+  const jobFile = put("xwing_external");
+  const job = await client.batches.open(jobFile);
+  assert.deepEqual([job.resultSuite, await job.state()], [XWING, "accepted"]);
+  const { status, ended, summary } = await job.refresh();
+  assert.deepEqual([status, ended, summary], ["completed", true, await job.verify(Buffer.from(read))]);
+  await assert.rejects(all(job.results()), refusal("SealedJobFileError", "result_key_missing"));
+  const resultKey = { suite: XWING, publicKey: Buffer.alloc(1216), name: "unit", decapsulate: () => assert.fail("asked") };
+  const held = await client.batches.open(jobFile, { resultKey });
+  const unavailable = refusal("SealedCryptoUnavailableError", "xwing_unavailable");
+  await assert.rejects(all(held.results()), unavailable);
+  assert.equal(gateway.seen.length, 3);
+  // With the seed in the file, its key pair cannot be checked, so the same job does not open at all.
+  await assert.rejects(client.batches.open(put("xwing_accepted")), unavailable);
 });
 
 for (const [name, change, error] of [
