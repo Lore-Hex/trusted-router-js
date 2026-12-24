@@ -39,6 +39,7 @@ const files = {
 const notRun = {
   "README.md": "the vectors' documentation",
   "deletion-marker.json": "a stored object that only the gateway reads",
+  "gateway/pool-job.json": "run whole by sealed-pool.test.js",
   "job-file.json": "run whole by sealed-job.test.js",
   "sealing-document.json": "run whole by sealed-custody.test.js",
   "tool.json": "run by sealed-tool-vectors.test.js",

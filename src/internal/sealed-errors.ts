@@ -231,9 +231,12 @@ export type SealedReadOutcome =
 /**
  * A sealed batch could not be read, or it has not finished.
  *
- * HTTP 410 with `batch_expired` means that the 28-day read window from
- * `endedAt` has closed. For HTTP 410 with `sealing_key_lost`, keep the local
- * files private and contact support with the batch id to request a refund.
+ * HTTP 410 with `batch_expired` means that the time for reading is over: it ends
+ * 28 days after `endedAt`, or 25 for a Pool order. The status `expired` says how a
+ * job ended. It does not by itself end the time for reading.
+ *
+ * For HTTP 410 with `sealing_key_lost`, keep the local files private and contact
+ * support with the batch id to request a refund.
  */
 export class SealedBatchReadError extends SealedBatchError {
   readonly outcome: SealedReadOutcome;

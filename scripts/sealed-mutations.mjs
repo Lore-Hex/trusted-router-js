@@ -496,6 +496,28 @@ group(engine, "sealed-batch-reads", [
   ["the caller's own copy of a report", "a report is the caller's own copy", "return { ...report, jobFileFound };", "return Object.assign(report, { jobFileFound });"],
 ]);
 
+// --- Pool orders ---------------------------------------------------------------------------
+
+const gatewayJob = "a Pool job that the gateway made is sent, followed and read: pool-x25519-expired";
+const readmeOrder = "the README's Pool order runs as it stands";
+group(engine, "sealed-pool", [
+  ["how long a Pool order can be read", "a Pool order can be read for 25 days", "isPoolBatch(batchId) ? 25 : 28", "28"],
+  ["how long a managed batch can be read", "a managed batch can be read for 28 days", "isPoolBatch(batchId) ? 25 : 28", "25"],
+  ["the header of a read", gatewayJob, '"TR-Sealed-Header": view.header.toString("base64"), ', ""],
+  ["the encapsulation of a read", gatewayJob, ', "TR-Sealed-Enc": view.enc.toString("base64")', ""],
+  ["the batch of a read", gatewayJob, "path: `${batchesPath}/${view.batchId}`", "path: batchesPath"],
+  ["the receipt of a job that runs", "another job's receipt does not verify for a Pool job that runs", "receiptVerified = receipt !== null;", "receiptVerified = true;"],
+]);
+group(finished, "sealed-pool", [
+  ["the run of each answer", gatewayJob, "checked.runs[answer.index]", "checked.runs[0]"],
+]);
+group(formats, "sealed-pool", [
+  ["what a stored order's min_privacy means when it is left out", gatewayJob, 'min_privacy: "confidential", ...terms', 'min_privacy: "any", ...terms'],
+]);
+group("internal/sealed-create.ts", "sealed-pool", [
+  ["what a new order's min_privacy means when it is left out", readmeOrder, 'privacy ?? "confidential"', 'privacy ?? "any"'],
+]);
+
 const facade = "batches.ts";
 group(facade, "sealed-batches", [
   ["a bare key fetch", "the sealing key is fetched without anything of the client's", "  if (anonymous) {\n    // Like", "  if (false) {\n    // Like"],

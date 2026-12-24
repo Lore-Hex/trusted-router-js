@@ -20,9 +20,9 @@ import {
 } from "./sealed-errors.js";
 import { decideThen, MAX_ENVELOPE_BYTES, refuse, type CheckedSealingKey, type SealingKeyChecker } from "./sealed-evidence.js";
 import {
-  checkText, encodeHeader, errorCode, finishedRead, MAX_CREATE_REPLY_BYTES, MAX_ENDPOINT_BYTES, MAX_MODEL_BYTES,
-  MAX_REFUSAL_ANSWER_BYTES, MAX_REJECTED_ANSWER_BYTES, memberOf, parseSealedCreate, poolAsSent, readApiAnswer,
-  returnedAnswer, sha256, SUITE_X25519, summaryFromRead,
+  checkText, encodeHeader, errorCode, finishedRead, isPoolBatch, MAX_CREATE_REPLY_BYTES, MAX_ENDPOINT_BYTES,
+  MAX_MODEL_BYTES, MAX_REFUSAL_ANSWER_BYTES, MAX_REJECTED_ANSWER_BYTES, memberOf, parseSealedCreate, poolAsSent,
+  readApiAnswer, returnedAnswer, sha256, SUITE_X25519, summaryFromRead,
 } from "./sealed-formats.js";
 import { beginX25519 } from "./sealed-hpke.js";
 import {
@@ -641,7 +641,7 @@ async function send(call: SealedCall, place: JobPlace, job: JobFile, body: Buffe
         throw notTaken(file, first);
       }
       case "stopped": case "gone":
-        throw stopped(outcome, status, file);
+        throw stopped(outcome, status, file, job.batchId);
       case "uncertain": {
         const wait = pauseFor(status !== null && isBusy(status) ? retryAfterOf(reply) : null, pause);
         pause = Math.min(pause * 2, longestPause);
@@ -680,13 +680,14 @@ const keyLost = "The gateway reports that the sealing key was lost before the ba
   + "saved body private. As the owner, contact support with the batch ID to request a refund of all charges for this "
   + "job. If you still need results after confirming the loss, submit a new batch with a new job file. The library will "
   + "not resubmit automatically.";
-const readWindowClosed = "The 28-day read window from endedAt has closed. The gateway no longer serves the results. Keep "
-  + "the job file and any results you saved.";
+/** What `410 batch_expired` says of a batch: a Pool order can be read for a shorter time than the others. */
+const readWindowClosed = (batchId: string): string => `The ${isPoolBatch(batchId) ? 25 : 28}-day read window from endedAt `
+  + "has closed. The gateway no longer serves the results. Keep the job file and any results you saved.";
 
-function stopped({ kind, reason, detail }: No, status: number | null, file: string): SealedCreateError {
+function stopped({ kind, reason, detail }: No, status: number | null, file: string, batchId: string): SealedCreateError {
   let hint = "";
   if (status === 410 && reason === "sealing_key_lost") hint = ` ${keyLost}`;
-  if (status === 410 && reason === "batch_expired") hint = ` ${readWindowClosed}`;
+  if (status === 410 && reason === "batch_expired") hint = ` ${readWindowClosed(batchId)}`;
   const lost = ["batch_deleted", "batch_expired", "sealing_key_lost"].includes(reason);
   const again = sendLater.includes(status) && !lost
     ? "sending the same body again now would not help, and the library does not seal again by itself. The job file and "
@@ -756,13 +757,15 @@ async function createEvidence(call: SealedCall, place: JobPlace, view: BatchView
   return evidenceIn(await read(call, view, call.apiKey), view);
 }
 
-function gone(reply: Answer, { state, receipt }: JobFile): SealedBatchReadError {
+function gone(reply: Answer, { batchId, state, receipt }: JobFile): SealedBatchReadError {
   const code = codeOf(reply);
   const { status } = reply;
   if (status === 410 && code === "batch_deleted") {
     return new SealedBatchReadError("the batch was deleted; its answers are gone", code, "deleted", status);
   }
-  if (status === 410 && code === "batch_expired") return new SealedBatchReadError(readWindowClosed, code, "expired", status);
+  if (status === 410 && code === "batch_expired") {
+    return new SealedBatchReadError(readWindowClosed(batchId), code, "expired", status);
+  }
   if (status === 410 && code === "sealing_key_lost") return new SealedBatchReadError(keyLost, code, "key_lost", status);
   if (status === 404) {
     const proven = state === "accepted" && receipt !== null;
