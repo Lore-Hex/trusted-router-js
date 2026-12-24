@@ -102,8 +102,8 @@ export class Authority {
     };
   }
 
-  // A signing certificate that lasts a minute to each side of `at`, with the log's timestamp in it.
-  signer({ at, identity, issuer, brokenTimestamp }) {
+  // A signing certificate that lasts a minute to each side of `at`, with the certificate log's timestamp in it.
+  signer({ at, identity, issuer, brokenTimestamp, withTimestamp }) {
     const key = newKey();
     const parts = {
       name: "", key, from: at - 60, to: at + 60, serial: randomBytes(8),
@@ -111,7 +111,8 @@ export class Authority {
         extension("1.3.6.1.4.1.57264.1.1", false, issuer)],
     };
     // The log signs the certificate as it is before its timestamps are added.
-    const { tbs: before } = this.#certificate(parts);
+    const { tbs: before, cert } = this.#certificate(parts);
+    if (!withTimestamp) return { key, cert };
     const stamp = Buffer.alloc(8);
     stamp.writeBigUInt64BE(BigInt(at) * 1000n);
     const covered = bytes([0, 0], stamp, [0, 1], sha(spki(this.ca)),
@@ -125,8 +126,8 @@ export class Authority {
   /** The bundle of a list's exact bytes, as a value to change and spell out. */
   bundle(raw, options = {}) {
     const { at = NOW, signedAt = at, identity = SIGNER, issuer = ISSUER, brokenTimestamp = false,
-      brokenSignature = false, recorded = null } = options;
-    const { key, cert } = this.signer({ at: signedAt, identity, issuer, brokenTimestamp });
+      withTimestamp = true, brokenSignature = false, recorded = null } = options;
+    const { key, cert } = this.signer({ at: signedAt, identity, issuer, brokenTimestamp, withTimestamp });
     this.made.set(b64(cert), { identity, issuer });
     const signature = b64(signed(key, brokenSignature ? bytes(raw, "x") : raw));
     const body = wire({

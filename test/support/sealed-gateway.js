@@ -47,9 +47,16 @@ export class Gateway {
         method: init.method, url: String(url), path: new URL(url).pathname, headers: new Headers(init.headers),
         body: init.body, init,
       };
-      this.seen.push(request);
+      // A client that asks without end is told no, so that its test ends.
+      if (this.seen.push(request) > 1000) return refuse(418, "unit");
       return this.route(request);
     };
+  }
+
+  /** A new epoch, whose key is answered from now on. The gateway still opens for the earlier ones. */
+  renew() {
+    this.epoch = new Holder();
+    this.epochs.push(this.epoch);
   }
 
   /** What was asked, in order. */

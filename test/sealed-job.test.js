@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
@@ -88,6 +89,12 @@ for (const [name, variant, edit, reason, message] of [
   ["a body outside the folder", "x25519_sealed", (d) => { d.body = "../orders.sealed.body"; }, "job_file_invalid", /bare file name/],
   ["a body that names a folder", "x25519_sealed", (d) => { d.body = ".."; }, "job_file_invalid", /bare file name/],
   ["an epoch time as text", "x25519_sealed", (d) => { d.epoch.seal_not_after = "1"; }, "job_file_invalid", /whole number/],
+  ["an epoch that the document does not name", "x25519_sealed", (d) => { d.epoch.id = "0".repeat(32); }, "job_file_mismatch", /not named/],
+  ["a sealing key that its id does not name", "x25519_sealed", (d) => {
+    const document = JSON.parse(b64(d.key_evidence.document));
+    for (const { keys } of document.epochs) for (const key of keys) key.public_key = Buffer.alloc(32, 9).toString("base64");
+    d.key_evidence.document = Buffer.from(JSON.stringify(document)).toString("base64");
+  }, "job_file_mismatch", /does not match its key_id/],
   ["an epoch that is no id", "x25519_sealed", (d) => { d.epoch.id = d.epoch.id.toUpperCase(); }, "job_file_invalid", /hex digits/],
   ["an empty token", "x25519_sealed", (d) => { d.key_evidence.att = ""; }, "job_file_invalid", /att/],
   ["a key document that is none", "x25519_sealed", (d) => { d.key_evidence.document = "e30="; }, "job_file_invalid", /not a sealing-key document/],
@@ -114,6 +121,7 @@ test("a job file that does not parse carries nothing of itself", () => {
     });
   }
   refuses("[]", "job_file_invalid", /an object/);
+  refuses(Buffer.alloc(64 * 1024 * 1024 + 1, 32), "job_file_invalid", /too large/);
   refuses('{"v":1e0}', "job_file_version");
 });
 
@@ -237,12 +245,18 @@ test("only a regular file that stays in place is read", (t) => {
   assert.equal(readRegularFile(join(directory, "link"), 100).kind, "unfit");
   assert.throws(() => readJobFile(join(directory, "link")), { reason: "job_file_invalid", message: /regular file/ });
 
+  if (process.platform !== "win32") {
+    execFileSync("mkfifo", [join(directory, "pipe")]);
+    assert.equal(readRegularFile(join(directory, "pipe"), 100).kind, "unfit");
+  }
+
   const { openSync, readSync } = fs;
   const other = join(directory, "other");
   fs.writeFileSync(other, "67890");
-  // Another file takes the name between the look at it and the open.
-  t.mock.method(fs, "openSync", (name, ...rest) => openSync(name === file ? other : name, ...rest), { times: 1 });
+  // Another file takes the name between the look at it and the open, and stays.
+  t.mock.method(fs, "openSync", (...args) => { fs.renameSync(other, file); return openSync(...args); }, { times: 1 });
   assert.equal(kind(), "unfit");
+  assert.equal(kind(), "read");
   // The file changes while it is read.
   t.mock.method(fs, "readSync", (...args) => { fs.writeFileSync(file, "123456"); return readSync(...args); }, { times: 1 });
   assert.equal(kind(), "unfit");
@@ -261,8 +275,11 @@ test("cleanup removes the checked file, and only that one", (t) => {
 
   const before = checked();
   fs.writeFileSync(file, "changed since");
+  const { ino } = fs.lstatSync(file);
+  const moves = t.mock.method(fs, "renameSync");
   removeCheckedFile(file, before);
-  assert.equal(fs.readFileSync(file, "utf8"), "changed since");
+  assert.deepEqual([fs.readFileSync(file, "utf8"), fs.lstatSync(file).ino, moves.mock.callCount()], ["changed since", ino, 0]);
+  moves.mock.restore();
 
   // Another file takes the name just before the move: it is put back.
   const { renameSync } = fs;

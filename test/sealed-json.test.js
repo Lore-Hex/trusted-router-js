@@ -4,8 +4,8 @@ import { integerJson, parseJson, scanJson } from "../dist/internal/sealed-json.j
 
 const facts = (text) => {
   assert.notEqual(parseJson(text), undefined, text);
-  const { duplicate, fraction, members } = scanJson(text);
-  return { duplicate, fraction, members: Object.fromEntries(members) };
+  const { duplicate, members } = scanJson(text);
+  return { duplicate, members: Object.fromEntries(members) };
 };
 
 test("what is not JSON gives undefined and no error that quotes it", () => {
@@ -15,9 +15,9 @@ test("what is not JSON gives undefined and no error that quotes it", () => {
   assert.equal(parseJson("null"), null);
 });
 
-test("members, duplicates at any depth and spelled fractions", () => {
+test("members, and duplicates at any depth", () => {
   assert.deepEqual(facts('{"a": {"b":[1, 2]} , "c":"}\\"," , "d":-0,"e":true}'), {
-    duplicate: false, fraction: false,
+    duplicate: false,
     members: { a: '{"b":[1, 2]}', c: '"}\\","', d: "-0", e: "true" },
   });
   assert.equal(facts('{"a":1,"b":{"a":1}}').duplicate, false);
@@ -25,8 +25,6 @@ test("members, duplicates at any depth and spelled fractions", () => {
   for (const text of ['{"a":1,"a":1}', '{"a":1,"\\u0061":2}', '[0,{"x":[{"k":1 , "k" : 2}]}]', '{"\\\\":1,"\\\\":2}']) {
     assert.equal(facts(text).duplicate, true, text);
   }
-  for (const text of ["1.0", "[1e0]", '{"a":-2E+3}', '{"a":[0,1.5]}']) assert.equal(facts(text).fraction, true, text);
-  for (const text of ["10", "[0,-1]", '{"1.5":"1e5"}', "[true,false,null]"]) assert.equal(facts(text).fraction, false, text);
   assert.deepEqual(facts("{}").members, {});
   assert.deepEqual(facts(' {"a" :[ ] } ').members, { a: "[ ]" });
   assert.deepEqual(facts('[{"a":1}]').members, {});
@@ -64,7 +62,7 @@ test("the scan agrees with 3,000 generated texts", () => {
     if (kind === 0) return pick(["true", "false", "null"]);
     if (kind === 1) return spell(pick(names));
     if (kind === 2) return pick(["0", "-0", "17", "-9007199254740993"]);
-    if (kind === 3) { made.fraction = true; return mark + pick(["1.0", "-0.5", "1e3", "2E-7", "0.10e+2"]) + mark; }
+    if (kind === 3) { made.fractions += 1; return mark + pick(["1.0", "-0.5", "1e3", "2E-7", "0.10e+2"]) + mark; }
     if (kind === 4) return pick(["[]", "{}", "[ ]", "{ }"]);
     if (kind === 5) return "[" + Array.from({ length: 1 + next(3) }, () => space() + value(depth + 1, made) + space()).join(",") + "]";
     const seen = new Set();
@@ -78,14 +76,14 @@ test("the scan agrees with 3,000 generated texts", () => {
     });
     return "{" + parts.join(",") + "}";
   }
-  const seen = { duplicate: 0, fraction: 0, members: 0 };
+  const seen = { duplicates: 0, fractions: 0, members: 0 };
   for (let i = 0; i < 3000; i++) {
-    const made = { duplicate: false, fraction: false, members: Object.create(null) };
+    const made = { duplicate: false, fractions: 0, members: Object.create(null) };
     const marked = space() + value(0, made) + space();
     const text = plain(marked);
     const scanned = scanJson(text);
     assert.notEqual(parseJson(text), undefined, text);
-    assert.deepEqual([scanned.duplicate, scanned.fraction], [made.duplicate, made.fraction], text);
+    assert.equal(scanned.duplicate, made.duplicate, text);
     assert.deepEqual([...scanned.members].sort(),
       Object.entries(made.members).map(([name, member]) => [name, plain(member)]).sort(), text);
     assert.equal(scanned.integers, marked.replace(/\u0001[^\u0001]*\u0001/g, "0.5"));
@@ -93,8 +91,9 @@ test("the scan agrees with 3,000 generated texts", () => {
       // The text of a member is the value that the parser gives.
       assert.deepEqual(parseJson(member), Object.getOwnPropertyDescriptor(parseJson(text), name).value, text);
     }
-    for (const key of ["duplicate", "fraction"]) seen[key] += Number(made[key]);
+    seen.duplicates += Number(made.duplicate);
+    seen.fractions += made.fractions;
     seen.members += scanned.members.size;
   }
-  assert.ok(seen.duplicate > 100 && seen.fraction > 100 && seen.members > 1000, JSON.stringify(seen));
+  assert.ok(seen.duplicates > 100 && seen.fractions > 100 && seen.members > 1000, JSON.stringify(seen));
 });

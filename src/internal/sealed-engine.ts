@@ -244,6 +244,8 @@ function serializeRequests(requests: Iterable<unknown>): { plaintexts: Buffer[];
     if (typeof item.custom_id !== "string" || !isRecord(item.body)) {
       throw invalid("a request needs a string custom_id and a body object", index);
     }
+    // JSON.stringify would write what this gives in place of the request.
+    if (typeof item.toJSON === "function") throw invalid("a request with a toJSON of its own", index);
     let text: string;
     try {
       text = JSON.stringify(item, strict);
@@ -805,7 +807,7 @@ async function refreshed(call: SealedCall, file: string, held: JobFile, deadline
     } else {
       const receipt = unlessRefused(() => verifyBatchObject(view, document));
       receiptVerified = receipt !== null;
-      if (receipt !== null) job = accept(file, job, job.receipt === null ? receipt : null);
+      if (receipt !== null) job = accept(file, job, receipt);
       else job = acceptEvidence(file, job, document, view);
     }
     const replaced = replaces === null ? null : await replacedReport(call, file, replaces, history);

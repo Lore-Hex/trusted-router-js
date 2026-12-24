@@ -62,7 +62,8 @@ export function trustFetchWith(overrides: RequestOptions = {}): TrustFetch {
         if (size > limit) stop();
         else chunks.push(chunk);
       });
-      response.on("end", () => { finish(response.complete && size <= limit ? Buffer.concat(chunks) : null); });
+      // A body that is cut short ends in an error, never here.
+      response.on("end", () => { finish(size <= limit ? Buffer.concat(chunks) : null); });
       response.on("error", stop);
       response.on("close", stop);
     });

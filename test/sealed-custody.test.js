@@ -53,6 +53,7 @@ const formCases = [
   ["with a digest that is null", (bundle) => { bundle.messageSignature.messageDigest = null; }],
   ["without material", (bundle) => { bundle.verificationMaterial = null; }],
   ["with a public key", (bundle) => { bundle.verificationMaterial.publicKey = {}; }],
+  ["without its certificate", (bundle) => { delete bundle.verificationMaterial.certificate; }],
   ["with a chain of certificates", ({ verificationMaterial: material }) => {
     material.x509CertificateChain = { certificates: [material.certificate] };
     delete material.certificate;
@@ -81,7 +82,8 @@ test("a bundle that is no strict JSON is refused by its form", () => {
 });
 test("a list of no bytes, or of over 16 KiB, is refused before its signature", () => {
   for (const raw of [Buffer.alloc(0), Buffer.concat([list, Buffer.alloc(16 * 1024, 32)])]) {
-    refused(4, "invalid_custody_list", () => check(simple(), [pairOf(raw), null]));
+    refused(4, "invalid_custody_list", () => check(simple(), [{ raw, bundle: Buffer.from("no bundle") }, null]),
+      /the list must fit in 16 KiB/);
   }
 });
 
@@ -102,6 +104,7 @@ const flip = (text) => (text[5] === "A" ? "B" : "A").padStart(6, text.slice(0, 5
 const signatureCases = [
   ["over other bytes", { brokenSignature: true }],
   ["whose certificate the certificate log did not sign", { brokenTimestamp: true }],
+  ["whose certificate has no timestamp of that log", { withTimestamp: false }],
   ["whose certificate had ended at the log time", { signedAt: NOW - 1000 }],
   ["of another workflow", { identity: SIGNER.replace("custody-list-gcp", "another") }],
   ["of a name that the signer's name matches as a pattern", { identity: SIGNER.replace("github.com", "githubxcom") }],

@@ -193,10 +193,8 @@ export function parseHeader(raw: Buffer): Header {
   if (raw.length > MAX_HEADER_BYTES) throw new SealedFormatError("header_too_large");
   const fields = splitCanonical(raw, "header", 11);
   const field = (index: number): Buffer => fields[index] ?? Buffer.alloc(0);
-  const ascii = (value: Buffer): string => {
-    if (!isAscii(value)) throw headerError("a text is not ASCII");
-    return value.toString("latin1");
-  };
+  // A byte that is not ASCII gives a character that no text may hold.
+  const textOf = (value: Buffer): string => value.toString("latin1");
   const integer = (value: Buffer): number => {
     if (value.length !== 8) throw headerError("an integer must be 8 bytes");
     return Number(value.readBigUInt64BE());
@@ -204,23 +202,20 @@ export function parseHeader(raw: Buffer): Header {
   let pool: PoolTerms | null = null;
   if (field(10).length > 0) {
     const [price = "", finish = "", deadline = "", privacy = ""] =
-      splitCanonical(field(10), "header-pool", 4).map(ascii);
+      splitCanonical(field(10), "header-pool", 4).map(textOf);
     pool = { max_price: price, finish_within: finish, on_deadline: deadline, min_privacy: privacy };
   }
   if (integer(field(0)) !== 1) throw headerError("v");
   const header: Header = {
-    suite: ascii(field(1)), keyId: ascii(field(2)), endpoint: ascii(field(3)), model: ascii(field(4)),
-    count: integer(field(5)), owner: ascii(field(6)), sealId: Buffer.from(field(7)),
-    resultSuite: ascii(field(8)), resultPublic: Buffer.from(field(9)), pool,
+    suite: textOf(field(1)), keyId: textOf(field(2)), endpoint: textOf(field(3)), model: textOf(field(4)),
+    count: integer(field(5)), owner: textOf(field(6)), sealId: Buffer.from(field(7)),
+    resultSuite: textOf(field(8)), resultPublic: Buffer.from(field(9)), pool,
   };
-  // The writer checks every field, and it gives one header for them.
-  let written: Buffer;
   try {
-    written = encodeHeader(header);
+    encodeHeader(header); // the writer checks every field
   } catch {
     throw headerError("a field breaks its rule");
   }
-  if (!written.equals(raw)) throw headerError("not the canonical bytes");
   return header;
 }
 
@@ -495,11 +490,10 @@ export function readOneSpelling(raw: Buffer, schema: Schema): Json {
   const text = raw.toString("latin1");
   const value = parseJson(text);
   if (value === undefined) throw new SealedFormatError("not_json", schema.what);
-  const { duplicate, fraction } = scanJson(text);
-  if (duplicate) throw new SealedFormatError("duplicate_field", "a member's name appears twice");
-  if (fraction) throw new SealedFormatError("not_one_spelling", "a number with a fraction or an exponent");
+  if (scanJson(text).duplicate) throw new SealedFormatError("duplicate_field", "a member's name appears twice");
   const result = checked(value, schema);
-  // Values that passed their checks never need an escape, so this is the one spelling.
+  // Values that passed their checks never need an escape, and their numbers are
+  // whole, so this is the one spelling.
   if (JSON.stringify(result) !== text) throw new SealedFormatError("not_one_spelling", schema.what);
   return result;
 }

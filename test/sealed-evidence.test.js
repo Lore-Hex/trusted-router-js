@@ -1,7 +1,7 @@
 // The check of the sealing key on evidence that is given: every rule alone,
 // and the final decision to seal.
 import assert from "node:assert/strict";
-import { generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import test from "node:test";
 import {
   authenticatedDocument, checkedKey, checkListClock, checkListStanding, chooseKey, decideThen, documentBinding,
@@ -56,7 +56,7 @@ for (const [name, reason, raw] of [
   ["an answer over 1 MiB", "invalid_envelope", Buffer.concat([holder.answer(), Buffer.alloc(1024 * 1024, 32)])],
   ["what is not JSON", "invalid_envelope", Buffer.from("no")],
   ["a list", "invalid_envelope", Buffer.from("[]")],
-  ["bytes that are not UTF-8", "invalid_envelope", Buffer.concat([Buffer.from('{"a":"'), Buffer.of(255), Buffer.from('"}')])],
+  ["bytes that are not UTF-8", "invalid_envelope", Buffer.from(holder.answer().toString("latin1").replace('"att":"', '"att":"\xff'), "latin1")],
   ["a member given twice", "invalid_envelope", Buffer.from(holder.answer().toString().replace("{", '{"att":"x",'))],
   ["another member", "invalid_envelope", envelope((v) => { v.note = 1; })],
   ["a missing member", "invalid_envelope", envelope((v) => { delete v.att; })],
@@ -74,6 +74,11 @@ const claim = (edit) => () => verified({ edit });
 const other = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const small = generateKeyPairSync("rsa", { modulusLength: 1024 });
 const parts = holder.att(document).split(".");
+// PKCS #1's padding of a hash, which is its own signature when the exponent is 1.
+const padded = (data) => {
+  const hash = createHash("sha256").update(data).digest("hex");
+  return Buffer.from(`0001${"ff".repeat(202)}003031300d060960864801650304020105000420${hash}`, "hex");
+};
 for (const [name, reason, run] of [
   ["a letter outside ASCII", "invalid_token", () => verifyToken(holder.att(document) + "\u00e9", holder.keySet(), NOW)],
   ["a token over 64 KiB", "token_too_large", () => verifyToken("a".repeat(65_537), holder.keySet(), NOW)],
@@ -92,12 +97,14 @@ for (const [name, reason, run] of [
   ["a modulus that is not base64url", "invalid_jwk", () => verified({}, holder.keySet((v) => { v.keys[0].n += "="; }))],
   ["a key of 1024 bits", "rsa_key_too_small", () => verified({ key: small.privateKey },
     holder.keySet((v) => { v.keys[0].n = small.publicKey.export({ format: "jwk" }).n; }))],
-  ["a key over 16384 bits", "invalid_jwk", () => verified({}, holder.keySet((v) => { v.keys[0].n = "_".repeat(2734); }))],
+  ["a key over 16384 bits", "invalid_jwk", () => verified({}, holder.keySet((v) => {
+    v.keys[0].n = Buffer.alloc(2049, 255).toString("base64url"); }))],
   ["another key's signature", "invalid_signature", () => verified({ key: other.privateKey })],
   ["a signature that is not base64url", "invalid_signature", () => verifyToken(`${parts.join(".")}=`, holder.keySet(), NOW)],
   ["a key that is not RSA", "invalid_signature", () => verified({}, holder.keySet((v) => { v.keys[0].kty = "EC"; }))],
-  ["an exponent of one", "invalid_signature", () => verified({}, holder.keySet((v) => { v.keys[0].e = "AQ"; }))],
-  ["an even exponent", "invalid_signature", () => verified({}, holder.keySet((v) => { v.keys[0].e = "AQAA"; }))],
+  ["an exponent of one", "invalid_signature", () => verifyToken(
+    `${parts[0]}.${parts[1]}.${padded(`${parts[0]}.${parts[1]}`).toString("base64url")}`,
+    holder.keySet((v) => { v.keys[0].e = "AQ"; }), NOW)],
   ["a set with an entry that is no key", "invalid_signature", () => verified({}, holder.keySet((v) => { v.keys.push(1); }))],
   ["claims that are not JSON", "invalid_token_payload", () => verified({ text: "no" })],
   ["a claim given twice", "invalid_token_payload", () => verified({

@@ -1,6 +1,6 @@
 // Sealed batches from the create to its outcome, against a stand-in gateway.
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs, { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { signingPair } from "./support/sealed-evidence.js";
@@ -44,16 +44,30 @@ test("the result key's private half is in the job file and nowhere else", async 
   for (const value of [job, gateway]) assert.ok(!JSON.stringify(Object.getOwnPropertyDescriptors(value)).includes(seed));
 });
 
+const mine = { workspaceId: "unit-workspace", headers: { "x-unit": "1", "x-api-key": "unit" } };
+
 test("the sealing key is fetched without anything of the client's", async (t) => {
-  const { gateway, create } = world(t, { workspaceId: "unit-workspace", headers: { "x-unit": "1", "x-api-key": "unit" } });
+  const { gateway, create } = world(t, mine);
   await create();
-  const [key, sent] = gateway.seen;
+  const [key] = gateway.seen;
   assert.equal(key.url, "https://gateway.test/sealing-key");
   assert.deepEqual([...key.headers.keys()].sort(), ["accept", "accept-encoding", "user-agent"]);
   assert.equal(key.headers.get("accept-encoding"), "identity");
-  assert.deepEqual([key.init.credentials, key.init.redirect], ["omit", "manual"]);
+  assert.equal(key.init.credentials, "omit");
+});
+
+test("no redirect is followed", async (t) => {
+  const { gateway, create } = world(t);
+  const job = await create();
+  await job.refresh();
+  assert.deepEqual(gateway.seen.map(({ init }) => init.redirect), ["manual", "manual", "manual"]);
+});
+
+test("a create carries the client's headers, and no other key beside its own", async (t) => {
+  const { gateway, create } = world(t, mine);
+  await create();
+  const [, sent] = gateway.seen;
   assert.equal(sent.url, "https://gateway.test/api/beta/batches");
-  assert.equal(sent.init.redirect, "manual");
   for (const [name, value] of [
     ["authorization", `Bearer ${caller}`], ["x-trustedrouter-workspace", "unit-workspace"], ["x-unit", "1"],
     ["content-type", "application/json"], ["x-api-key", null],
@@ -127,8 +141,8 @@ test("no more of an answer to the key fetch is read than its limit needs", async
   let cancelled = false;
   made.gateway.keyAnswers.push(() => new Response(new ReadableStream({
     pull(controller) {
-      pulled++;
-      controller.enqueue(new Uint8Array(256 * 1024));
+      if (++pulled === 64) controller.close();
+      else controller.enqueue(new Uint8Array(256 * 1024));
     },
     cancel() { cancelled = true; },
   }, { highWaterMark: 0 })));
@@ -170,10 +184,32 @@ test("when the evidence has gone stale at the decision, the key is checked once 
   const { machine } = await import("../dist/internal/sealed-engine.js");
   const { check } = machine.checker;
   machine.checker.check = (answer, _now, suites) => check(answer, 1801100000, suites);
-  gateway.keyAnswers.push(stale);
+  gateway.keyAnswers.push(stale, () => new Response(gateway.epoch.answer()), () => refuse(503, "unit"));
   gateway.epoch.now = 1801100000;
   await assert.rejects(create(), refusal("SealingKeyError", "token_expired", { step: 2 }));
   assert.deepEqual(gateway.asked, [keyPath, keyPath]);
+});
+
+test("a batch is sealed on the evidence of the second check, when the first went stale", async (t) => {
+  const { gateway, create, stored } = world(t);
+  const { machine } = await import("../dist/internal/sealed-engine.js");
+  const { SealingKeyError } = await import("../dist/internal/sealed-errors.js");
+  const { checker } = machine;
+  let decisions = 0;
+  machine.checker = { ...checker, deciding(key, held) {
+    if (++decisions === 1) throw new SealingKeyError("unit", "custody_list_superseded", 4);
+    return checker.deciding(key, held);
+  } };
+  const first = gateway.epoch;
+  gateway.keyAnswers.push(() => {
+    const answer = new Response(first.answer());
+    gateway.renew(); // the next answer names another epoch
+    return answer;
+  });
+  await create();
+  assert.deepEqual([gateway.asked, decisions], [[keyPath, keyPath, createPath], 2]);
+  assert.notEqual(gateway.epoch.epochId, first.epochId);
+  assert.deepEqual([stored().epoch.id, stored().state], [gateway.epoch.epochId, "accepted"]);
 });
 
 test("an endless disagreement of two lists is not asked about again", async (t) => {
@@ -197,6 +233,7 @@ for (const [name, requests, text, index = 0] of [
   ["half of a surrogate pair", [{ custom_id: "a", body: { text: "\ud800" } }], /not JSON/],
   ["half of a surrogate pair in a name", [{ custom_id: "a", body: { "\udc00": 1 } }], /not JSON/],
   ["half of a surrogate pair in a custom_id", [{ custom_id: "\ud800", body: {} }], /not JSON/],
+  ["another spelling of its own", [{ custom_id: "a", body: {}, toJSON: () => ({ custom_id: "b" }) }], /toJSON/],
 ]) {
   test(`requests that cannot be sealed: ${name}`, async (t) => {
     const made = world(t);
@@ -221,7 +258,9 @@ test("a cycle is refused and nothing of the request is quoted", async (t) => {
 test("more than 50,000 requests are refused, and no more are taken", async (t) => {
   const made = world(t);
   let taken = 0;
-  made.options = { requests: { *[Symbol.iterator]() { for (;;) { taken++; yield { custom_id: "a", body: {} }; } } } };
+  made.options = { requests: { *[Symbol.iterator]() {
+    while (taken < 60_000) { taken++; yield { custom_id: "a", body: {} }; }
+  } } };
   await nothingMade(made, refusal("SealedFormatError", "invalid_request", { index: null }, /more than 50000 requests/));
   assert.equal(taken, 50_001);
 });
@@ -287,6 +326,29 @@ test("a file that appears while the key is checked is not written over", async (
   assert.deepEqual([readdirSync(dir), readFileSync(body(), "utf8")], [["orders.sealed.body"], "mine"]);
   assert.ok(!gateway.asked.includes(createPath));
 });
+
+for (const [name, reason, change] of [
+  ["the body is gone", "body_missing", ({ body }) => { rmSync(body()); }],
+  ["other bytes are in the body's place", "body_mismatch", ({ body }) => { writeFileSync(body(), "{}"); }],
+  ["another file has the body's bytes and its name", "body_changed", ({ body }) => {
+    writeFileSync(`${body()}.other`, readFileSync(body()));
+    renameSync(`${body()}.other`, body());
+  }],
+  ["the job file holds something else", "job_file_changed", ({ file }) => { writeFileSync(file(), "{}"); }],
+]) {
+  test(`nothing is sent when, after the files were written, ${name}`, async (t) => {
+    const made = world(t);
+    const { linkSync } = fs;
+    let links = 0;
+    t.mock.method(fs, "linkSync", (from, to) => {
+      linkSync(from, to);
+      // The body gets its name first, and then the job file.
+      if (++links === 2) change(made);
+    });
+    await assert.rejects(made.create(), refusal("SealedJobFileError", reason));
+    assert.deepEqual([links, made.gateway.asked], [2, [keyPath]]);
+  });
+}
 
 test("what does not go together is refused by name", async (t) => {
   const { client, file, create } = world(t);
@@ -432,15 +494,17 @@ test("a failure is named by its kind, and nothing of it is quoted", async (t) =>
 });
 
 test("a call that is given up ends with the signal's reason, and the files stay", async (t) => {
-  const { gateway, create, stored, body } = world(t);
-  const stop = new AbortController();
-  gateway.createAnswers.push(({ init }) => {
-    assert.equal(init.signal, stop.signal);
-    stop.abort(new Error("unit: enough"));
-    return lost();
-  });
-  await assert.rejects(create({ signal: stop.signal }), /unit: enough/);
-  assert.deepEqual([stored().state, existsSync(body())], ["sealed", true]);
+  for (const timeout of [undefined, 0]) { // with time for another attempt, and without
+    const { gateway, create, stored, body } = world(t);
+    const stop = new AbortController();
+    gateway.createAnswers.push(({ init }) => {
+      assert.equal(init.signal, stop.signal);
+      stop.abort(new Error("unit: enough"));
+      return lost();
+    });
+    await assert.rejects(create({ signal: stop.signal, timeout }), /unit: enough/);
+    assert.deepEqual([stored().state, existsSync(body())], ["sealed", true]);
+  }
 });
 
 // --- a create that is refused -----------------------------------------------------------------
@@ -478,7 +542,9 @@ for (const [name, answer] of [
     seal: gateway.seal(job, other), final: gateway.summaryOf(job, { by: other }),
     results: [gateway.answerOf(job, 0, { by: other })],
   })],
-  ["that does not say that it is sealed", (gateway, job) => ({ ...gateway.running(job), sealed: false })],
+  ["that does not say that it is sealed", (gateway, job) => ({
+    ...gateway.finished(job), seal: gateway.seal(job), sealed: false,
+  })],
   ["of another batch", (gateway, job) => ({ ...gateway.running(job), id: "batch_" + "0".repeat(32) })],
   ["that is no object", () => []],
 ]) {
@@ -651,6 +717,24 @@ test("a create whose key changes before the first send sends nothing", async (t)
   assert.deepEqual([gateway.asked, stored().state, existsSync(body())], [[keyPath], "sealed", true]);
 });
 
+test("a create goes with the key that it was checked with, whatever the client says after that", async (t) => {
+  const { gateway, create, client } = world(t);
+  let held = caller;
+  let checking = false;
+  Object.defineProperty(client, "apiKey", { get: () => {
+    const key = held;
+    if (checking) held = "unit-other"; // from the second look on
+    return key;
+  } });
+  gateway.keyAnswers.push(() => {
+    checking = true;
+    return new Response(gateway.epoch.answer());
+  });
+  assert.equal(await (await create()).state(), "accepted");
+  assert.equal(client.apiKey, "unit-other");
+  assert.equal(gateway.seen[1].headers.get("authorization"), `Bearer ${caller}`);
+});
+
 test("a create whose key changes between attempts sends no more", async (t) => {
   const { gateway, create, client } = world(t);
   gateway.createAnswers.push(() => {
@@ -713,4 +797,23 @@ test("a body that is replaced while its job is accepted stays", async (t) => {
   });
   await create();
   assert.equal(readFileSync(body(), "utf8"), "mine");
+});
+
+test("a file with the body's bytes that takes its name while the job is accepted stays", async (t) => {
+  const { gateway, create, file, body, stored } = world(t);
+  const { renameSync: rename } = fs;
+  let arrived;
+  gateway.createAnswers.push((request) => {
+    t.mock.method(fs, "renameSync", (from, to) => {
+      rename(from, to);
+      if (to !== file() || arrived) return;
+      writeFileSync(file("copy"), readFileSync(body()));
+      arrived = statSync(file("copy")).ino;
+      rename(file("copy"), body());
+    });
+    return gateway.accept(request);
+  });
+  await create();
+  assert.equal(stored().state, "accepted");
+  assert.equal(statSync(body()).ino, arrived);
 });

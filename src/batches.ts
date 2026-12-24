@@ -118,8 +118,9 @@ export interface SealedBatchResult {
 /** How long a call may go on asking. */
 export interface SealedBatchCallOptions {
   /**
-   * Milliseconds from the call's start within which a request may start. The
-   * first is always made, and one under way is not cut short.
+   * Milliseconds within which a request may start, from the call's start or, for
+   * a create, from the first send of its body. The first request is always made,
+   * and one under way is not cut short.
    */
   timeout?: number;
   /** Ends the call, and the request under way. The job file stays as it is. */
@@ -417,6 +418,11 @@ export class Batches {
    *
    * A private model needs a client with an image-pinned `gatewayPolicy` even when
    * the batch is sealed. Without one both files are kept and no create is sent.
+   *
+   * What goes wrong with the batch is a `SealedBatchError` of one kind or another.
+   * An error of another family that comes after the files were written, such as
+   * a policy that is not met or your signal's reason, leaves both files in place:
+   * the batch may exist if an attempt was made before it.
    */
   create(options: NewSealedBatch): Promise<SealedBatchJob>;
   create(options: StoredSealedBatch): Promise<SealedBatchJob>;

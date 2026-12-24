@@ -177,15 +177,15 @@ const existsAlready = (file: string) =>
   new SealedJobFileError(`${path.basename(file)} exists already; it is not replaced`, "job_file_exists", file);
 
 // Give a written file its name, which fails if anything is there: a hard link,
-// or, where the file system has none, the name taken first and the written file
-// then put in its place. A file that is there, or appears meanwhile, is never
+// or, where there can be none, the name taken first and the written file then
+// put in its place. A file that is there, or appears meanwhile, is never
 // replaced.
 function giveName(temporary: string, file: string): void {
   try {
     fs.linkSync(temporary, file);
     return;
-  } catch (error) {
-    if (errorCode(error) === "EEXIST") throw existsAlready(file);
+  } catch {
+    // The file system has no hard links, or the name is taken, as the next step finds.
   }
   try {
     fs.closeSync(fs.openSync(file, "wx", 0o600));

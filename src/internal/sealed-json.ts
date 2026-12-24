@@ -21,8 +21,6 @@ export function parseJson(text: string): unknown {
 export interface JsonFacts {
   /** An object, at any depth, gives a member twice (names after escapes). */
   duplicate: boolean;
-  /** A number has a fraction or an exponent in its spelling. */
-  fraction: boolean;
   /** Each member of the outermost object with the exact text of its value. */
   members: Map<string, string>;
   /** The text with 0.5 in place of every number that is not spelled as an integer of at most 2^53. */
@@ -43,7 +41,7 @@ function stringEnd(text: string, start: number): number {
 
 /** Facts about a text that parseJson has accepted. */
 export function scanJson(text: string): JsonFacts {
-  const facts: JsonFacts = { duplicate: false, fraction: false, members: new Map(), integers: "" };
+  const facts: JsonFacts = { duplicate: false, members: new Map(), integers: "" };
   let copied = 0;
   // One entry for each open container: an object's names so far, or null for an array.
   const open: (Set<string> | null)[] = [];
@@ -76,9 +74,7 @@ export function scanJson(text: string): JsonFacts {
       number.lastIndex = at;
       const found = number.exec(text);
       const spelled = found?.[0] ?? ch;
-      const fraction = found?.[1] !== undefined;
-      if (fraction) facts.fraction = true;
-      if (fraction || (spelled.length > 15 && BigInt(spelled) > maxInteger)) {
+      if (found?.[1] !== undefined || (spelled.length > 15 && BigInt(spelled) > maxInteger)) {
         facts.integers += text.slice(copied, at) + "0.5";
         copied = at + spelled.length;
       }

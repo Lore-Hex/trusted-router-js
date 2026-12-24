@@ -1,7 +1,7 @@
 // What a client reads of a sealed batch: its state, its signed summary, its
 // answers, and the batch that it replaces, against a stand-in gateway.
 import assert from "node:assert/strict";
-import { copyFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { copyFileSync, existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join, relative } from "node:path";
 import test from "node:test";
 import { decapsulateX25519, generateX25519, x25519Public } from "../dist/internal/sealed-hpke.js";
@@ -88,9 +88,9 @@ test("a receipt that is verified later is added to a job accepted without one, a
   assert.equal((await job.refresh()).receiptVerified, true);
   const { receipt } = stored();
   assert.equal(receipt, gateway.seal(batch).receipt);
-  const before = readFileSync(job.jobFile);
+  const { ino } = statSync(job.jobFile);
   await job.refresh();
-  assert.deepEqual(readFileSync(job.jobFile), before);
+  assert.equal(statSync(job.jobFile).ino, ino); // the same file, not one like it
 });
 
 test("a receipt that does not verify leaves the job as it was", async (t) => {
@@ -222,6 +222,17 @@ test("wait gives up when no further read fits in its time", async (t) => {
   await assert.rejects(job.wait({}), /^TypeError: timeout must be/);
 });
 
+test("reading the job file again before a read takes of the time too", async (t) => {
+  const { job, time, gateway, file } = await given(t);
+  const { openSync: open } = fs;
+  t.mock.method(fs, "openSync", (name, ...rest) => {
+    if (name === file() && time.pauses.length === 1) time.now += 60_000;
+    return open(name, ...rest);
+  });
+  await assert.rejects(job.wait({ timeout: 6000 }), readError("timeout", "timeout"));
+  assert.deepEqual([gateway.seen.length, time.pauses], [1, [2000]]);
+});
+
 test("a status that the library does not name reaches no error", async (t) => {
   const { job, gateway, batch } = await given(t);
   const odd = { ...gateway.running(batch), status: "unit words" };
@@ -346,8 +357,9 @@ for (const [name, change, error] of [
 // --- a batch that replaces another ------------------------------------------------------------------------
 
 const second = "second.sealed.json";
-async function replacing(t, { replaces = (made) => made.file() } = {}) {
+async function replacing(t, { replaces = (made) => made.file(), renewed = false } = {}) {
   const made = await given(t, { known: false });
+  if (renewed) made.gateway.renew();
   const job = await made.create({ jobFile: made.file(second), replaces: replaces(made) });
   const [, batch] = made.gateway.jobs.values();
   made.gateway.seen.length = 0;
@@ -371,10 +383,13 @@ test("a batch sealed again names the one it replaces, and each read looks for th
 });
 
 test("the replaced batch is checked with its own epoch's key", async (t) => {
-  const { job, first, batch, gateway } = await replacing(t);
-  gateway.readAnswers.push(() => reply(200, gateway.running(batch)),
-    () => reply(200, gateway.batch(first, { seal: gateway.seal(first, other) })));
-  assert.equal((await job.refresh()).replaced.accepted, false);
+  const { job, first, batch, gateway } = await replacing(t, { renewed: true });
+  assert.notEqual(first.epoch, batch.epoch);
+  for (const [by, accepted] of [[other, false], [batch.by, false], [first.by, true]]) {
+    gateway.readAnswers.push(() => reply(200, gateway.running(batch)),
+      () => reply(200, gateway.batch(first, { seal: gateway.seal(first, by) })));
+    assert.equal((await job.refresh()).replaced.accepted, accepted);
+  }
 });
 
 test("an error of the job's own read tells what was found of the batch that it replaces", async (t) => {
@@ -405,7 +420,13 @@ test("the replaced batch's job file is looked for from here, and beside the job 
   writeFileSync(file(second), JSON.stringify(beside));
   const opened = await client.batches.open(file(second));
   assert.equal((await opened.refresh()).replaced.jobFileFound, true);
-  // What has the name must be that very batch's file.
+  // What has the name must be that very batch's file, and name its epoch.
+  for (const [name, value] of [["id", "0".repeat(32)], ["result_signing_key", Buffer.alloc(32, 9).toString("base64")]]) {
+    const another = structuredClone(beside);
+    another.replaces.epoch[name] = value;
+    writeFileSync(file(second), JSON.stringify(another));
+    assert.equal((await (await client.batches.open(file(second))).refresh()).replaced.jobFileFound, false, name);
+  }
   const { batch_id: id } = beside.replaces;
   writeFileSync(file(), readFileSync(file(), "utf8").replace(id, id.replace(/.$/, (digit) => digit === "0" ? "1" : "0")));
   assert.equal((await opened.refresh()).replaced.jobFileFound, false);

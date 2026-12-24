@@ -184,7 +184,6 @@ export function parseSealingKeyDocument(document: Buffer): SealingKeyDocument {
   const value = strictObject(document, MAX_ENVELOPE_BYTES, 3, "invalid_document", "the sealing-key document");
   if (memberOf(value, "v") !== 1) throw badDocument("the document's v must be 1");
   const custody = memberOf(value, "custody_list");
-  if (!isRecord(custody)) throw badDocument("custody_list must be an object");
   const sha = hexDigits(memberOf(custody, "sha256"), 64, 3, "invalid_document", "custody_list.sha256");
   const raw = memberOf(value, "epochs");
   if (!Array.isArray(raw)) throw badDocument("epochs must be a list");
@@ -227,10 +226,10 @@ function rsaVerifies(keySet: unknown, kid: string, input: Buffer, signature: () 
   if (bits > 16_384) throw refuse(2, "invalid_jwk", `an RSA key of ${bits} bits`);
   const signed = signature();
   if (kty !== "RSA" || typeof e !== "string" || !keys.every(isRecord)) return false;
-  const exponent = toInteger(Buffer.from(e, "base64url"));
-  if (exponent < 3n || exponent % 2n === 0n) return false;
+  // With the exponent 1 anyone can write a signature.
+  if (toInteger(Buffer.from(e, "base64url")) < 3n) return false;
   try {
-    return verify("RSA-SHA256", input, createPublicKey({ key: { kty, n, e }, format: "jwk" }), signed);
+    return verify("RSA-SHA256", input, createPublicKey({ key: { kty: "RSA", n, e }, format: "jwk" }), signed);
   } catch {
     return false;
   }

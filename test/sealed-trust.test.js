@@ -2,9 +2,10 @@
 // and when it updates the Sigstore root. The hosts are stand-ins on the loopback
 // address, or a table of answers.
 import assert from "node:assert/strict";
-import { once } from "node:events";
-import { createServer } from "node:https";
+import { EventEmitter, once } from "node:events";
+import https, { createServer } from "node:https";
 import test from "node:test";
+import { rootCertificates } from "node:tls";
 import { gzipSync } from "node:zlib";
 import { GCP_JWKS_URI } from "../dist/attestation.js";
 import { BUNDLE_PATH, HOSTS, LIST_PATH } from "../dist/internal/sealed-custody.js";
@@ -78,10 +79,24 @@ for (const [name, answer] of [
 ]) {
   test(`a trust fetch gives nothing for ${name}`, async (t) => {
     const { seen, options } = await host(t, ["unit.invalid"], answer);
+    const started = performance.now();
     assert.equal(await trustFetchWith(options)(url, 100), null);
+    assert.ok(performance.now() - started < 5000, "it does not wait for its 10 seconds");
     assert.equal(seen.length, 1);
   });
 }
+test("a trust fetch takes the authorities that ship with Node, and no agent that is shared", async (t) => {
+  let given;
+  t.mock.method(https, "request", (_, options) => {
+    given = options;
+    const request = Object.assign(new EventEmitter(), { destroy() {}, end() { this.emit("error", new Error("unit")); } });
+    return request;
+  });
+  assert.equal(await trustFetchWith()(url, 100), null);
+  assert.deepEqual(given.ca, [...rootCertificates]);
+  assert.equal(given.rejectUnauthorized, true);
+  assert.notEqual(given.agent, https.globalAgent);
+});
 test("a trust fetch checks the certificate against its own authorities and the host's name", async (t) => {
   const { seen, options } = await host(t, ["other.invalid"], (response) => { response.end("1"); });
   const previous = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
@@ -106,28 +121,35 @@ test("a trust fetch ends after 10 seconds, wherever it is, and at an abort", asy
   });
   const reached = () => new Promise((resolve) => { waiting.push(resolve); });
   t.mock.timers.enable({ apis: ["setTimeout"] });
+  // What a fetch has given by now. Nothing waits for one that does not end.
+  const started = (more, signal) => {
+    let given;
+    void trustFetchWith({ ...options, ...more })(url, 100, signal).then((body) => { given = body; });
+    return async () => {
+      await new Promise(setImmediate);
+      return given;
+    };
+  };
   for (step of ["body", "headers"]) {
-    let ended = false;
     const there = reached();
-    const fetched = trustFetchWith(options)(url, 100).finally(() => { ended = true; });
+    const given = started();
     await there;
     t.mock.timers.tick(9_999);
-    await new Promise(setImmediate);
-    assert.equal(ended, false);
+    assert.equal(await given(), undefined);
     t.mock.timers.tick(1);
-    assert.equal(await fetched, null);
+    assert.equal(await given(), null);
   }
   // A name lookup that does not return, and an authority that never answers.
-  const stalled = trustFetchWith({ ...options, lookup: () => {} })(url, 100);
+  const stalled = started({ lookup: () => {} });
   t.mock.timers.tick(10_000);
-  assert.equal(await stalled, null);
+  assert.equal(await stalled(), null);
   const stop = new AbortController();
   const there = reached();
-  const aborted = trustFetchWith(options)(url, 100, stop.signal);
+  const aborted = started({}, stop.signal);
   await there;
   stop.abort();
-  assert.equal(await aborted, null);
-  assert.equal(await trustFetchWith(options)(url, 100, stop.signal), null);
+  assert.equal(await aborted(), null);
+  assert.equal(await started({}, stop.signal)(), null);
   await new Promise(setImmediate);
   assert.equal(await new Promise((resolve) => { server.getConnections((_, open) => resolve(open <= 4)); }), true);
 });
