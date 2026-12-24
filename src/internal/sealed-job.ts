@@ -101,18 +101,41 @@ export interface JobPlace {
   readonly body: string;
 }
 
-/** A relative path starts in the folder `from`, or, without one, in the process's own at this moment. */
-export function placeOf(given: string, from: string | null = null): JobPlace {
-  const whole = from === null || path.parse(given).root ? given : from + path.sep + given;
+/**
+ * A job file's path, tied to the folder that the process was in at the call and,
+ * on Windows, to that folder's drive. One that cannot be tied is refused. `from`
+ * gives the folder, or null where there is no process. It is asked only for a
+ * path that needs it, and its error goes to the caller. `system` is Node's path
+ * module for the path's system.
+ */
+export function wholePath(given: string, from: () => string | null, system: path.PlatformPath = path): string {
+  const unfit = (why: string) => new SealedJobFileError(`the path of a job file ${why}`, "job_file_invalid", given);
+  const { root, base } = system.parse(given);
+  // Taking such a path apart finds a file where the caller named a folder.
+  if (given.endsWith("/") || given.endsWith(system.sep) || base === "." || base === "..") {
+    throw unfit("ends with a separator, `.` or `..`, so it names a folder");
+  }
+  // On Windows the process has a folder on every drive, and each can change.
+  if (root.endsWith(":")) throw unfit("has a drive without its folder: name that too, as in C:\\jobs\\batch.json");
+  if (!base) throw unfit("names a share, and no file on it");
+  const needsDrive = system.sep === "\\" && root.length === 1; // `\batch.json`
+  if (root && !needsDrive) return given;
+  const folder = from();
+  if (folder === null) return given;
+  return needsDrive ? system.parse(folder).root.replace(/[\\/]$/, "") + given : folder + system.sep + given;
+}
+
+/** `given` is the path as the caller spelled it, for what is shown, and `whole` the same one made whole. */
+export function placeOf(given: string, whole = given): JobPlace {
   const folder = fs.realpathSync.native(path.dirname(whole));
-  const name = path.basename(given);
+  const name = path.basename(whole);
   return { given, file: path.join(folder, name), body: path.join(folder, bodyFileName(name)) };
 }
 
 /** The place of a job file that should be there: without its folder there is no job file. */
-export function placeOfJob(given: string, from: string | null = null): JobPlace {
+export function placeOfJob(given: string, whole = given): JobPlace {
   try {
-    return placeOf(given, from);
+    return placeOf(given, whole);
   } catch (error) {
     throw errorCode(error) === "ENOENT" ? missingFile(given) : unfitFile(given);
   }

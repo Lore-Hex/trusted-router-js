@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import fs, {
-  existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+  existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import http from "node:http";
 import { basename, join } from "node:path";
@@ -460,6 +460,40 @@ test("a relative path starts in the folder that the process is in at the call, w
   }
   assert.deepEqual([first, join(first, "data"), second].map((name) => readdirSync(name)),
     [["current", "data", "new.json", "old.json", "url.json"], ["child", "linked.json"], []]);
+});
+
+test("a relative path has the system's error when the folder of the call is gone, and is not sought in a later one", async (t) => {
+  const { gateway, create, client, dir } = world(t);
+  const [gone, later] = [join(dir, "gone"), join(dir, "later")];
+  mkdirSync(later);
+  gateway.createAnswers.push((request) => { gateway.open(request); return lost(); });
+  await assert.rejects(create({ jobFile: join(later, "old.json"), timeout: 0 }), uncertain("no_answer", { jobFile: join(later, "old.json") }));
+  const now = () => [gateway.asked.length, ...readdirSync(later).map((name) => [name, readFileSync(join(later, name), "utf8")])];
+  const before = now();
+  const here = process.cwd();
+  /** Make the call in a folder that has just been removed, and be in a later one as soon as it has given its promise. */
+  const called = (call) => {
+    mkdirSync(gone);
+    process.chdir(gone);
+    rmdirSync(gone);
+    const made = call();
+    process.chdir(later);
+    return made;
+  };
+  try {
+    for (const call of [
+      () => create({ jobFile: "new.json" }), () => client.batches.create({ jobFile: "old.json" }), () => client.batches.open("old.json"),
+      () => create({ jobFile: join(later, "new.json"), replaces: "old.json" }),
+    ]) await assert.rejects(called(call), { name: "Error", code: "ENOENT", syscall: "uv_cwd" });
+    assert.deepEqual(now(), before);
+    // A path that starts in no folder does not need this one.
+    const [old, again] = [join(later, "old.json"), join(later, "new.json")];
+    assert.equal(await (await called(() => client.batches.open(old))).state(), "sealed");
+    assert.equal((await called(() => create({ jobFile: pathToFileURL(again), replaces: old }))).jobFile, again);
+    assert.equal(await (await called(() => client.batches.create({ jobFile: pathToFileURL(old) }))).state(), "accepted");
+  } finally {
+    process.chdir(here);
+  }
 });
 
 test("a path that ends with a separator or a dot names a folder, and no job file", async (t) => {

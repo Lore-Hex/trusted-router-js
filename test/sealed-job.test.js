@@ -3,14 +3,14 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix, win32 } from "node:path";
 import test from "node:test";
 import { inspect } from "node:util";
 import { SealedCryptoUnavailableError, SealedJobFileError } from "../dist/internal/sealed-errors.js";
 import { answerInfo, computeBatchId } from "../dist/internal/sealed-formats.js";
 import {
   bodyFileName, decodeJobFile, encodeJobFile, jobFileBytes, NewFile, placeOf, placeOfJob, readJobFile, readRegularFile,
-  removeCheckedFile, syncFolder, updateJobFile, writeNewJobFile,
+  removeCheckedFile, syncFolder, updateJobFile, wholePath, writeNewJobFile,
 } from "../dist/internal/sealed-job.js";
 import { openWithSeed } from "../dist/internal/sealed-recipient.js";
 import { meanwhile } from "./support/sealed-files.js";
@@ -169,16 +169,58 @@ test("the system says where a job file is, and the caller's spelling is kept for
   fs.writeFileSync(join(directory, "data/orders.json"), "mine");
   assert.throws(() => writeNew(given, "first"), { reason: "job_file_exists", path: given });
   const [here, there] = [process.cwd(), join(directory, "data")];
-  // A folder that is named with a relative path goes in front of it as it is.
+  // The folder of a call goes in front of a relative path as it is.
   const place = { file: join(directory, "data/orders.json"), body: join(directory, "data/orders.body") };
-  assert.deepEqual(placeOf("orders.json", there), { given: "orders.json", ...place });
-  assert.deepEqual(placeOf("current/../orders.json", directory), { given: "current/../orders.json", ...place });
-  assert.deepEqual(placeOfJob(given, here), { given, ...place });
+  for (const [name, from] of [["orders.json", there], ["current/../orders.json", directory], [given, here]]) {
+    for (const placed of [placeOf, placeOfJob]) assert.deepEqual(placed(name, wholePath(name, () => from)), { given: name, ...place });
+  }
   process.chdir(there);
   try {
     assert.deepEqual(placeOf("orders.json"), { given: "orders.json", file: join(there, "orders.json"), body: join(there, "orders.body") });
   } finally {
     process.chdir(here);
+  }
+});
+
+test("a path is tied to the folder and the drive of the call", () => {
+  const work = String.raw`D:\work`;
+  const share = String.raw`\\server\share`;
+  for (const [system, folder, given, whole] of [
+    [posix, "/work", "orders.json", "/work/orders.json"], [posix, "/work", "../orders.json", "/work/../orders.json"],
+    [posix, "/work", "C:orders.json", "/work/C:orders.json"], [posix, "/work", String.raw`\orders.json`, String.raw`/work/\orders.json`],
+    [win32, work, "orders.json", String.raw`D:\work\orders.json`], [win32, work, "data/orders.json", String.raw`D:\work\data/orders.json`],
+    [win32, work, String.raw`\orders.json`, String.raw`D:\orders.json`], [win32, work, "/data/orders.json", "D:/data/orders.json"],
+    [win32, "D:\\", String.raw`\orders.json`, String.raw`D:\orders.json`],
+    [win32, String.raw`${share}\work`, String.raw`\orders.json`, String.raw`${share}\orders.json`],
+    [win32, share, String.raw`\orders.json`, String.raw`${share}\orders.json`], [win32, share, "orders.json", String.raw`${share}\orders.json`],
+  ]) assert.equal(wholePath(given, () => folder, system), whole);
+});
+
+test("a path that hangs on no folder and no drive needs none", () => {
+  const gone = () => { throw new Error("the folder is gone"); };
+  for (const [system, given] of [
+    [posix, "/data/orders.json"], [posix, "/orders.json"], [win32, String.raw`C:\data\orders.json`], [win32, "C:/orders.json"],
+    [win32, String.raw`\\server\share\orders.json`], [win32, String.raw`\\?\C:\orders.json`],
+  ]) assert.equal(wholePath(given, gone, system), given);
+  for (const [system, given] of [[posix, "orders.json"], [win32, "orders.json"], [win32, String.raw`\orders.json`]]) {
+    assert.throws(() => wholePath(given, gone, system), /^Error: the folder is gone$/);
+    assert.equal(wholePath(given, () => null, system), given); // where there is no process
+  }
+});
+
+test("on Windows a drive without its folder is refused, and so is a share without a file", () => {
+  const never = () => assert.fail("asked for a folder");
+  const refused = (given, text) => assert.throws(() => wholePath(given, never, win32), (error) => {
+    assert.deepEqual([error.name, error.reason, error.path], ["SealedJobFileError", "job_file_invalid", given]);
+    assert.match(error.message, text);
+    return true;
+  });
+  for (const given of ["C:orders.json", "c:orders.json", String.raw`C:data\orders.json`, "C:../orders.json", "C:"]) {
+    refused(given, /has a drive without its folder: name that too, as in C:\\jobs\\batch\.json$/);
+  }
+  for (const given of [String.raw`\\server\share`, "//server/share"]) refused(given, /names a share, and no file on it$/);
+  for (const given of ["C:\\", "C:.", "C:data/..", String.raw`C:\data\..`, "data\\", "data/", "//server/share/"]) {
+    refused(given, /so it names a folder$/);
   }
 });
 

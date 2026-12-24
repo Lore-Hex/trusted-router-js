@@ -141,9 +141,11 @@ export interface SealedBatchCallOptions {
 export interface StoredSealedBatch extends SealedBatchCallOptions {
   /**
    * Its path, which ends with the file's name. A relative one starts in the folder
-   * that the process is in when you make the call. Links on the way are followed
-   * when the library first opens the folder, which is a moment after the call: one
-   * that you switch in between can lead elsewhere.
+   * that the process is in when you make the call, and the call fails if that
+   * folder is gone. On Windows a drive needs a folder with it: `C:batch.json` is
+   * refused. Links on the way are followed when the library first opens the
+   * folder, which is a moment after the call: one that you switch in between can
+   * lead elsewhere.
    */
   jobFile: string | URL;
   resultKey?: ExternalResultKey;
@@ -173,8 +175,11 @@ export interface UnsealedBatch {
 /** A job file's path as a call found it. */
 export interface CalledPath {
   readonly file: string | URL;
-  /** The folder that the process was in, or null when it had none that can be named. */
-  readonly from: string | null;
+  /**
+   * Gives the folder that the process was in, or null where there is no process,
+   * and throws the system's error when that folder could not be found.
+   */
+  readonly from: () => string | null;
 }
 
 /** A request of a sealed call. */
@@ -246,15 +251,20 @@ async function sealedEngine(): Promise<Engine> {
 /**
  * Read in the call itself. The engine takes the path apart only once it is
  * loaded, and by then the process can be in another folder, and a URL changed.
+ * A folder that is gone is an error only for a path that starts in it.
  */
 function calledPath(file: string | URL): CalledPath {
-  let from: string | null = null;
+  return { file: file instanceof URL ? new URL(file) : file, from: folderNow() };
+}
+
+function folderNow(): CalledPath["from"] {
+  if (typeof process === "undefined") return () => null; // a browser
   try {
-    from = process.cwd();
-  } catch {
-    // A browser has no process, and a folder can be gone. Then the path stays as it is.
+    const folder = process.cwd();
+    return () => folder;
+  } catch (error) {
+    return () => { throw error; };
   }
-  return { file: file instanceof URL ? new URL(file) : file, from };
 }
 
 const createTimeout = 300_000;
