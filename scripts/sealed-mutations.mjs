@@ -496,7 +496,74 @@ group(engine, "sealed-batch-reads", [
   ["the caller's own copy of a report", "a report is the caller's own copy", "return { ...report, jobFileFound };", "return Object.assign(report, { jobFileFound });"],
 ]);
 
+// --- Pool orders ---------------------------------------------------------------------------
+
+const gatewayJob = "a Pool job that the gateway made is sent, followed and read: pool-x25519-expired";
+const readmeOrder = "the README's Pool order runs as it stands";
+const term = (name) => `the error for a Pool order with ${name} names the term, and says what may be there`;
+const namesAlone = "an error names only what the caller gave, and has rules for Pool orders alone";
+const notNow = "a Pool order that is not taken now can go later, as the same bytes";
+const sentBefore = (sender) => `a Pool order that ${sender} may have sent before is not denied, and a read says that it is running`;
+const meanwhile = (what) => `a Pool order that another call made meanwhile is not denied: it recorded ${what}`;
+const switchedOff = 'code === "sealed_pool_unavailable" && param === "pool"';
+group(engine, "sealed-pool", [
+  ["how long a Pool order can be read", "an answer that the time for reading a Pool order is over is told as the end of 25 days", "isPoolBatch(batchId) ? 25 : 28", "28"],
+  ["how long a managed batch can be read", "an answer that the time for reading a managed batch is over is told as the end of 28 days", "isPoolBatch(batchId) ? 25 : 28", "25"],
+  ["the header of a read", gatewayJob, '"TR-Sealed-Header": view.header.toString("base64"), ', ""],
+  ["the encapsulation of a read", gatewayJob, ', "TR-Sealed-Enc": view.enc.toString("base64")', ""],
+  ["the batch of a read", gatewayJob, "path: `${batchesPath}/${view.batchId}`", "path: batchesPath"],
+  ["the receipt of a job that runs", "another job's receipt does not verify for a Pool job that runs", "receiptVerified = receipt !== null;", "receiptVerified = true;"],
+  ["a pool without its form", "a pool with no max_price is refused before anything is sealed or sent", "poolAsSent(batch.pool)", "batch.pool as unknown as Pool"],
+  ["the refused term in the message", term("no on_deadline"), '(param === null ? "" : `, param ${param}`)', '""'],
+  ["what may be there", term("no on_deadline"), "hint = ` ${rule} The model", "hint = ` The model"],
+  ["what a change of a term needs", term("a max_price without its sign"), "rule !== undefined && isPoolBatch(batchId)"],
+  ["the rule for a model", namesAlone, '["model", \'A Pool order', '["grade", \'A Pool order'],
+  ["the rule for a price", term("a max_price without its sign"), '["pool.max_price", ', '["pool.price", '],
+  ["the form of a time", term("a finish_within under a minute"), '"A sealed Pool order takes a finish_within from 60 seconds to three days, as a whole number with "\n    + \'s, m, h or d ("4h", say), and', '"A sealed Pool order takes a finish_within from 60 seconds to three days, "\n    + \'and'],
+  ["the rules are for Pool orders", namesAlone, "rule !== undefined && isPoolBatch(batchId)", "rule !== undefined"],
+  ["the names that go into an error", namesAlone, '(param === "pool" || poolTakes.has(param))', "true"],
+  ["a refused term is no order to send later", term("a finish_within over three days"), switchedOff, 'code === "sealed_pool_unavailable" && param !== null'],
+  ["an answer about the form of the pool", namesAlone, switchedOff, 'param === "pool"'],
+  ["an order that is not taken now", notNow, switchedOff],
+  ["an earlier attempt of the same create", sentBefore("this call"), 'first && current.state === "sealed"', 'isNew && current.state === "sealed"'],
+  ["an earlier create of a stored body", sentBefore("another call"), "for (let first = isNew; ;", "for (let first = true; ;"],
+  ["a refusal that another call recorded", meanwhile("a refusal"), 'first && current.state === "sealed"', "first"],
+  ["an acceptance that another call recorded", meanwhile("its acceptance"), 'if (current.state === "accepted") return current; // another sending', 'if (current.state === "accepted" && outcome.kind === "not_taken") return current; // another sending'],
+  ["what may have been sent by another call", meanwhile("nothing"), '"refresh() the job first, once no other call is working on its job file. The job file and', '"The job file and'],
+  ["a second charge", sentBefore("another call"), "once no other call is working on its job file. ${mayExist}", "once no other call is working on its job file."],
+  ["the param of an order that is not taken now", notNow, 'reason, "stopped", file, 400, "pool")', 'reason, "stopped", file, 400)'],
+  ["the param of an order that may have been sent before", sentBefore("this call"), 'reason, file, 400, "pool")', "reason, file, 400)"],
+  ["the param of a refused term", term("another min_privacy"), "reason, kind, file, status, param)", "reason, kind, file, status)"],
+  ["the answer to a repeated create", "a repeated create of a Pool order gives the job when the order is in_progress", "status === 200 || status === 202", "status === 202"],
+  ["what to do without the stored body", "with the stored body gone, a refresh says what the gateway answers", ': refresh() the job to see "\n    + "what the gateway says of it"', '"'],
+]);
+group("internal/sealed-errors.ts", "sealed-pool", [
+  ["the param of an error", term("no on_deadline"), "this.param = param;", "this.param = null;"],
+  ["the param of an uncertain create", sentBefore("another call"), '"uncertain", jobFile, statusCode, param)', '"uncertain", jobFile, statusCode)'],
+]);
+group(finished, "sealed-pool", [
+  ["the run of each answer", gatewayJob, "checked.runs[answer.index]", "checked.runs[0]"],
+]);
+group(formats, "sealed-pool", [
+  ["what a stored order's min_privacy means when it is left out", gatewayJob, 'min_privacy: "confidential", ...terms', 'min_privacy: "any", ...terms'],
+]);
+group("internal/sealed-create.ts", "sealed-pool", [
+  ["what a new order's min_privacy means when it is left out", readmeOrder, 'privacy ?? "confidential"', 'privacy ?? "any"'],
+]);
+
 const facade = "batches.ts";
+const plainPool = "a pool that is no plain object is refused, sealed or not, and nothing is sent or written";
+const callsPool = "the terms are those of the call, from any plain object";
+group(facade, "sealed-pool", [
+  ["a pool that is no plain object", plainPool, "prototype !== null && !isRootPrototype(prototype)"],
+  ["a pool that is left out", plainPool, "if (pool == null) return null;", "if (!pool) return null;"],
+  ["a pool that inherits a term", plainPool, 'isRecord(prototype) && Object.hasOwn(prototype, "isPrototypeOf")', "isRecord(prototype) && Object.getPrototypeOf(prototype) === null"],
+  ["a pool of a built-in kind", plainPool, 'Object.prototype.toString.call(pool) === "[object Object]"', "isRecord(pool)"],
+  ["a pool that is an array without a prototype", plainPool, 'Object.prototype.toString.call(pool) === "[object Object]"', 'typeof pool === "object"'],
+  ["a pool of another realm", callsPool, 'Object.hasOwn(prototype, "isPrototypeOf")', "prototype === Object.prototype"],
+  ["a pool without a prototype", callsPool, "prototype !== null && ", ""],
+  ["the call's own copy of the terms", callsPool, "return { ...pool };", "return pool;"],
+]);
 group(facade, "sealed-batches", [
   ["a bare key fetch", "the sealing key is fetched without anything of the client's", "  if (anonymous) {\n    // Like", "  if (false) {\n    // Like"],
   ["a redirect", "no redirect is followed", 'method, redirect: "manual"', "method"],

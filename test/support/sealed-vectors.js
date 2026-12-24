@@ -15,9 +15,10 @@ export const b64 = (text) => Buffer.from(text, "base64");
 export const hex = (text) => Buffer.from(text, "hex");
 export const vectorBytes = (name) => readFileSync(new URL(name, root));
 export const vectors = (name) => JSON.parse(vectorBytes(name));
+const folders = ["gateway", "primitives"];
 export const vectorFiles = () => [
-  ...readdirSync(root).filter((name) => name !== "primitives"),
-  ...readdirSync(new URL("primitives/", root)).map((name) => "primitives/" + name),
+  ...readdirSync(root).filter((name) => !folders.includes(name)),
+  ...folders.flatMap((folder) => readdirSync(new URL(`${folder}/`, root)).map((name) => `${folder}/${name}`)),
 ].sort();
 
 /** Each case by its place and its name, or by its member's name. */

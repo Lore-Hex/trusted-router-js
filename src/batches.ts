@@ -1,6 +1,6 @@
 /**
- * Managed batches of requests. `client.batches.create` makes a **sealed** batch,
- * which this library encrypts, request by request, on your machine.
+ * Batches of requests. `client.batches.create` makes a **sealed** batch, which
+ * this library encrypts, request by request, on your machine.
  *
  * Before it seals, the library checks the gateway's sealing key: when the key's
  * attestation token was minted, an enclave held the key's private half, and it
@@ -18,7 +18,10 @@
  *
  * Sealed batches are a preview, and they need Node: a job file needs a file
  * system. Importing the package in a browser goes on working. What needs Node is
- * loaded at the first sealed call.
+ * loaded at the first sealed call. The preview covers the gateway's four batch
+ * endpoints, and sealed Pool orders (`pool`, see `create`) on all of them but
+ * `/v1/embeddings`. Save finished results before the time for reading ends: it is 28
+ * days from the signed summary's `endedAt`, or 25 for a Pool order.
  *
  * An **unsealed** batch (`createUnsealed`) is encrypted at rest with the cloud's
  * key service, as today's API has it. A batch says which it is in its `sealed`
@@ -39,11 +42,15 @@ export interface BatchRequest {
   body: Record<string, unknown>;
 }
 
-/** The terms of a Pool order. The preview's gateway refuses a sealed create that has them. */
+/** The terms of a Pool order, sent as you give them. `create` says which ones a sealed order takes. */
 export interface BatchPool {
+  /** A percentage from `"0.01%"` to `"10000%"`. */
   max_price: string;
+  /** A time such as `"90s"`, `"4h"` or `"3d"`. */
   finish_within: string;
+  /** Left out, it means `"spot"`, which a sealed order cannot have. */
   on_deadline?: string;
+  /** Left out, it means `"confidential"`. */
   min_privacy?: string;
 }
 
@@ -156,7 +163,7 @@ export interface NewSealedBatch extends StoredSealedBatch {
   endpoint: string;
   model: string;
   requests: Iterable<BatchRequest>;
-  /** Leave it unset: the preview's gateway refuses a sealed create that has one (`sealed_pool_unavailable`). */
+  /** Makes the batch an order in the Pool, with a grade as its `model`. `create` says which terms a sealed order takes. */
   pool?: BatchPool;
   /** False leaves the `custom_id` list out of the job file. */
   keepCustomIds?: boolean;
@@ -266,6 +273,24 @@ function folderNow(): CalledPath["from"] {
   } catch (error) {
     return () => { throw error; };
   }
+}
+
+/** The prototype that `{}` has, in this realm or another. Every such one has this method of its own. */
+const isRootPrototype = (prototype: unknown): boolean => isRecord(prototype) && Object.hasOwn(prototype, "isPrototypeOf");
+
+/**
+ * The caller's own copy of the terms, or null for none. Only a plain object is
+ * taken, as `JSON.parse` gives it: a copy would lose a term that the object
+ * inherits, and what is no object at all would be left out without a word.
+ */
+function termsOf(pool: BatchPool | null | undefined): Record<string, unknown> | null {
+  if (pool == null) return null;
+  const isObject = Object.prototype.toString.call(pool) === "[object Object]"; // no array, `arguments` or module
+  const prototype: unknown = isObject ? Object.getPrototypeOf(pool) : undefined;
+  if (prototype !== null && !isRootPrototype(prototype)) {
+    throw new TypeError("pool has to be a plain object with the terms of a Pool order");
+  }
+  return { ...pool };
 }
 
 const createTimeout = 300_000;
@@ -404,10 +429,16 @@ export class SealedBatchJob {
   }
 
   /**
-   * `refresh` until the job has ended, and give that status. Between reads the
-   * call pauses as the server suggests, for at most 60 seconds at a time. For a
-   * job made with `replaces`, each read is followed by one of the batch that it
-   * replaces.
+   * `refresh` until the job has ended, and give that status. A job that ended as
+   * `expired` or `failed` is given like one that `completed`: what became of each
+   * request is in its answer. Between reads the call pauses as the server
+   * suggests, for at most 60 seconds at a time. For a job made with `replaces`,
+   * each read is followed by one of the batch that it replaces.
+   *
+   * A Pool order runs for at most its `finish_within` and 25 hours, counted from
+   * the create. The summary normally comes right after the order's end, and later
+   * if the gateway was interrupted. When `timeout` is over first, call this again
+   * on the same job.
    */
   async wait(options: SealedBatchCallOptions & { timeout: number }): Promise<SealedBatchStatus> {
     return this.#opened.wait(this.#call(options, Number.NaN));
@@ -461,6 +492,21 @@ export class Batches {
    * **`jobFile` alone** sends the stored body of such a create again, with no new
    * look at the sealing key.
    *
+   * **`pool`** makes the batch an order in the Pool, with a grade as its `model`
+   * (`professional`, say) and terms such as `{ max_price: "85%", finish_within:
+   * "4h", on_deadline: "cancel" }`. For now a sealed order takes a `finish_within`
+   * from 60 seconds to three days, and not `"instant"`. Its `on_deadline` has to be
+   * given, as `"cancel"`: left out, it means `"spot"`, which a sealed order cannot
+   * have. Its `min_privacy` is `"confidential"`, or left out. The terms are sent as
+   * you give them. A `pool` that is no plain object ends the call with a `TypeError`,
+   * and one without a valid form with `SealedFormatError`, both before anything is
+   * sealed or sent (`null` is the same as none). A term that the
+   * gateway does not take ends it with `SealedCreateError`, whose `param` names it.
+   * The create does not check the credit for the order. If the gateway records a
+   * refusal for too little credit, the job ends as `failed`. If it first records that
+   * the time to place the order is over (one hour from the create, or `finish_within`
+   * if that is shorter), the job ends as `expired`. Neither costs anything.
+   *
    * `replaces` names the job file of a batch whose requests these are, sealed
    * again on your word: a second batch may then run and be charged beside the
    * first. It names only a job that is not known to be accepted.
@@ -479,6 +525,7 @@ export class Batches {
     const { endpoint, model, requests, pool, keepCustomIds, replaces, resultKey } = options;
     const jobFile = calledPath(options.jobFile);
     const replaced = replaces == null ? null : calledPath(replaces);
+    const terms = termsOf(pool);
     const call = callOf(this.#client, options, createTimeout, resultKey);
     const engine = await sealedEngine();
     call.signal?.throwIfAborted();
@@ -488,7 +535,7 @@ export class Batches {
       const [made, old] = engine.newPlaces(jobFile, replaced);
       place = made;
       created = await engine.create(call, place, {
-        endpoint, model, requests, pool: pool ? { ...pool } : null, keepCustomIds: keepCustomIds ?? true, replaces: old,
+        endpoint, model, requests, pool: terms, keepCustomIds: keepCustomIds ?? true, replaces: old,
       });
     } else if (endpoint != null || model != null || requests != null) {
       throw new TypeError("a new sealed batch needs endpoint, model and requests; to send a stored body again, pass "
@@ -513,9 +560,15 @@ export class Batches {
     return new SealedBatchJob(this.#client, place.given, engine.openJob(place), resultKey);
   }
 
-  /** Make an unsealed batch: no job file and no seal. Gives the batch object. */
-  createUnsealed({ endpoint, model, requests, pool }: UnsealedBatch): Promise<Record<string, unknown>> {
-    const body = { endpoint, model, ...(pool ? { pool } : {}), requests: [...requests] };
+  /**
+   * Make an unsealed batch: no job file and no seal. Gives the batch object. The
+   * terms in a `pool` go to the gateway as you give them, for it to judge. Without
+   * one, or with `null`, the batch is no Pool order. Anything else that is no plain
+   * object ends the call with a `TypeError` before anything is sent.
+   */
+  async createUnsealed({ endpoint, model, requests, pool }: UnsealedBatch): Promise<Record<string, unknown>> {
+    const terms = termsOf(pool);
+    const body = { endpoint, model, ...(terms && { pool: terms }), requests: [...requests] };
     return this.#json("POST", unsealedPath, body);
   }
 

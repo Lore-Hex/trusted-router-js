@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.13.0 (unreleased)
+
+### Added
+
+- Sealed Pool orders are part of the preview. With `pool` a sealed batch is an order in
+  the Pool, on `/v1/chat/completions`, `/v1/responses` and `/v1/messages`, with a grade
+  as the model. For now a sealed order takes a `finish_within` from 60 seconds to three
+  days, `on_deadline: "cancel"`, which has to be given, and confidential providers only.
+  Its results can be read for 25 days after `endedAt`, and those of the other sealed
+  batches for 28. The README says how such an order ends, what it costs and what stays
+  visible.
+- When the gateway does not take the model or a term of a Pool order, the error names it
+  in `SealedCreateError.param` (`pool.on_deadline`, say), and its message says what such
+  an order may have there. When the gateway takes no sealed Pool orders from the account
+  now (`sealed_pool_unavailable`, `param` is `pool`), the error says that the same bytes
+  can go later. If the library knows that the body may have been sent before, it is a
+  `SealedCreateUncertainError` instead: an order may exist, and `refresh()` looks for it.
+
+### Fixed
+
+- `create` and `createUnsealed` refuse a `pool` that is no plain object. An empty text,
+  `false` or `0` was dropped without a word, and so was a term that the object inherits.
+- The errors that report `410 batch_expired` for a Pool order say that reading ends 25
+  days after `endedAt`. They said 28, which is right for the other sealed batches.
+
 ## 0.12.0
 
 - Support the `verified` privacy floor with data collection denied. The existing `confidential` spelling remains available.

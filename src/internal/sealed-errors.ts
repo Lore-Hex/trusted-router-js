@@ -142,27 +142,33 @@ export type SealedCreateOutcome =
   | "gone"
   | "stopped";
 
-/** A sealed create that did not end accepted. `jobFile` stays where it is. */
+/**
+ * A sealed create that did not end accepted. `jobFile` stays where it is. `param`
+ * is what the gateway's answer was about, when it named the `model`, the `pool` or
+ * one of its terms (`pool.on_deadline`, say).
+ */
 export class SealedCreateError extends SealedBatchError {
   readonly outcome: SealedCreateOutcome;
   readonly jobFile: string | null;
   readonly statusCode: number | null;
+  readonly param: string | null;
 
   constructor(message: string, reason: string, outcome: SealedCreateOutcome,
-              jobFile: string | null, statusCode: number | null = null) {
+              jobFile: string | null, statusCode: number | null = null, param: string | null = null) {
     super(message, reason);
     this.name = "SealedCreateError";
     this.outcome = outcome;
     this.jobFile = jobFile;
     this.statusCode = statusCode;
+    this.param = param;
   }
 }
 
 /** The outcome of the create is not known: the batch may exist. */
 export class SealedCreateUncertainError extends SealedCreateError {
   constructor(message: string, reason: string, jobFile: string | null,
-              statusCode: number | null = null) {
-    super(message, reason, "uncertain", jobFile, statusCode);
+              statusCode: number | null = null, param: string | null = null) {
+    super(message, reason, "uncertain", jobFile, statusCode, param);
     this.name = "SealedCreateUncertainError";
   }
 }
@@ -231,9 +237,12 @@ export type SealedReadOutcome =
 /**
  * A sealed batch could not be read, or it has not finished.
  *
- * HTTP 410 with `batch_expired` means that the 28-day read window from
- * `endedAt` has closed. For HTTP 410 with `sealing_key_lost`, keep the local
- * files private and contact support with the batch id to request a refund.
+ * HTTP 410 with `batch_expired` means that the time for reading is over: it ends
+ * 28 days after `endedAt`, or 25 for a Pool order. The status `expired` says how a
+ * job ended. It does not by itself end the time for reading.
+ *
+ * For HTTP 410 with `sealing_key_lost`, keep the local files private and contact
+ * support with the batch id to request a refund.
  */
 export class SealedBatchReadError extends SealedBatchError {
   readonly outcome: SealedReadOutcome;
