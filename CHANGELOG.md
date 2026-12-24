@@ -8,13 +8,13 @@
   four batch endpoints. `create` checks the sealing key, seals every request on this
   machine, writes a job file and the sealed body before it sends the batch, and
   accepts the batch only on what the key's epoch signed for it. `refresh` and `wait`
-  check the receipt and, once the job has ended, the signed summary. `results` gives
-  nothing until the summary and the whole set of answers have passed their checks,
-  and `verify` makes those checks on a saved answer without the network. A create
-  whose outcome is not known is sent again byte for byte, always with the API key
-  that the call began with, and the library never seals the same requests twice by
-  itself. `replaces` names a job whose requests are sealed again on your word.
-  `createUnsealed` and `retrieveUnsealed` are today's unsealed batches.
+  check the receipt of a running job, and the signed summary alone of one that has
+  ended. `results` gives nothing until the summary and the whole set of answers have
+  passed their checks, and `verify` makes those checks on a saved answer without the
+  network. A create whose outcome is not known is sent again byte for byte, always
+  with the API key that the call began with, and the library never seals the same
+  requests twice by itself. `replaces` names a job whose requests are sealed again on
+  your word. `createUnsealed` and `retrieveUnsealed` are today's unsealed batches.
 - The job file is the one of the Python and Go clients: a job with an X25519 result
   key can be handed from one client to another. A job file that holds the private seed
   of an X-Wing result key cannot be opened here. The file holds the private half of

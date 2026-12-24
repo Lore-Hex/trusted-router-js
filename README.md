@@ -552,8 +552,10 @@ the loop never converges.
 `client.batches` sends many requests as one job, for the gateway's four batch
 endpoints: `/v1/chat/completions`, `/v1/responses`, `/v1/messages` and
 `/v1/embeddings`. A batch is **sealed** unless you ask for an unsealed one. While
-the gateway does not take sealed batches from your account, `create` says so
-(`SealedBatchesNotTakenError`).
+the gateway does not take sealed batches from your account, the first attempt of a
+new `create` ends with `SealedBatchesNotTakenError`. After an attempt that had no
+answer, and for a stored body that is sent again, the same answer settles nothing,
+and the error is `SealedCreateUncertainError` (below).
 
 Every batch says how it is protected, in its `sealed` field:
 
@@ -625,9 +627,13 @@ client to another.
 
 Let one program at a time work on a job file. Each change is made to what the file
 says at that moment, so an acceptance or a receipt that another program saved is
-kept, but nothing locks the file. If syncing the folder of the files to its disk
-fails, `create` sends nothing (`folder_not_synced`); where the system has no such
-sync, as on Windows, it goes on.
+kept, but nothing locks the file.
+
+Before its first request `create` syncs the folder of the files to its disk. If that
+fails, it sends nothing (`folder_not_synced`). Once a request has gone out, a failed
+sync ends nothing: the answer is written to the job file as always, and a crash
+could at most bring back the earlier file, which says less and nothing that is
+wrong. Where the system has no such sync, as on Windows, `create` goes on.
 
 A file system without hard links can be left with an empty file at one of the two
 names, when a process ends while its `create` puts the files in place. Every call
@@ -643,10 +649,11 @@ What each call checks before it returns anything:
 
 - `create` returns the job once something that the key's epoch signed for the
   batch verifies (its receipt, as a rule); the job file then says `accepted`.
-- `refresh()` of a running job gives its `status` and `requestCounts` as the
+- `refresh()` of a running job checks the receipt in the answer, and
+  `receiptVerified` says whether it verified. `status` and `requestCounts` are as the
   gateway says them: they are not signed, and nothing checks them. Once the job has
-  ended, the signed final summary is checked, and `status` is the summary's. Use
-  `summary.count`, `summary.completed` and `summary.failed` for verified counts.
+  ended, the signed final summary alone is checked, and `status` is the summary's.
+  Use `summary.count`, `summary.completed` and `summary.failed` for verified counts.
 - `wait({ timeout })` refreshes until a final summary verifies, and gives that
   status. Like `refresh()` it does not say whether the set of answers is complete.
 - `results()` gives nothing until the summary and the whole set of answers have
@@ -690,8 +697,10 @@ contact support with the batch ID to ask for a refund.
 
 Before it seals, a new `create` checks the sealing key, in six steps:
 
-1. The answer to `GET /sealing-key`, of at most 1 MiB. This one endpoint is read
-   uncompressed.
+1. The answer to `GET /sealing-key`. The library asks for it uncompressed, and takes
+   at most 1 MiB of what fetch hands over. An answer that comes compressed all the
+   same is unpacked by fetch, and there is no limit of its own on the compressed
+   bytes.
 2. Its attestation token: Google's signature, the issuer, the audience, its times,
    and the claims of a production Confidential Space.
 3. The token's binding of the exact bytes of the key document.

@@ -97,7 +97,10 @@ export interface SealedBatchStatus {
   /** The gateway's word as it gave it: not signed, and unchecked. */
   requestCounts: unknown;
   summary: SealedBatchSummary | null;
-  /** This read carried a receipt that verified. */
+  /**
+   * This read of a running job carried a receipt that verified. It is false for a
+   * job that has ended, of which the signed summary alone is checked.
+   */
   receiptVerified: boolean;
   /** For a job made with `replaces`: what was found of the batch that it replaces. */
   replaced: ReplacedBatch | null;
@@ -381,7 +384,7 @@ export class SealedBatchJob {
   /**
    * Read the job. While it runs, `status` and `requestCounts` are the gateway's
    * word, unsigned and unchecked, and its receipt is checked. Once it has ended,
-   * its signed summary is checked, and the status is that summary's. Whether the
+   * its signed summary alone is, and the status is that summary's. Whether the
    * answers are all there, and verify, is for `results`. `timeout` is 60 seconds
    * unless you give one.
    */

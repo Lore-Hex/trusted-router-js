@@ -293,7 +293,7 @@ export class NewFile {
   /**
    * Put the file in the place of the one that has its name. After a crash the
    * earlier one may be back, which says less and nothing that is wrong. So a
-   * folder that cannot be synced ends nothing here.
+   * folder that cannot be synced ends nothing here, unlike before a send.
    */
   replace(): void {
     this.#close();

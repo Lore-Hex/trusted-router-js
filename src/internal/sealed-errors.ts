@@ -126,7 +126,8 @@ export class SealedJobFileError extends SealedBatchError {
  *   "rejected"   The gateway found a request not valid, under its signature.
  *   "unchecked"  The gateway said that a request was not valid, but its answer
  *                could not be checked.
- *   "not_taken"  The gateway does not take sealed batches from this account.
+ *   "not_taken"  The gateway does not take sealed batches from this account, as
+ *                it said to the first attempt of a new create.
  *   "gone"       A 410 answer; see `reason`.
  *   "stopped"    Any other answer after which the SDK does not send again, or
  *                something here that keeps it from sending. The message says
@@ -203,7 +204,9 @@ export class SealedRequestRejectedError extends SealedCreateError {
 
 /**
  * The gateway does not take sealed batches from this account: it answered the
- * create's `seal` block as it answers an unknown field.
+ * `seal` block in the first attempt of a new create as it answers an unknown
+ * field. After an attempt that had no answer, and for a stored body, the same
+ * answer settles nothing: that is a SealedCreateUncertainError.
  */
 export class SealedBatchesNotTakenError extends SealedCreateError {
   constructor(message: string, reason: string, jobFile: string | null,
