@@ -651,7 +651,7 @@ export interface ReturnedAnswer {
 
 // The signature covers the hashes of the decoded members, so an answer, which
 // can be large, is not written again here.
-function returnedAnswer(value: unknown): ReturnedAnswer {
+export function returnedAnswer(value: unknown): ReturnedAnswer {
   const { fields, what, limit } = RETURNED_ANSWER;
   const { index, run, enc, ciphertext, sig } = checkObject(inOrder(value, fields), fields, what);
   const spelled = JSON.stringify({ index, run, enc, ciphertext: "", sig }).length + String(ciphertext).length;

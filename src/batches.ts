@@ -1,0 +1,483 @@
+/**
+ * Managed batches of requests. `client.batches.create` makes a **sealed** batch,
+ * which this library encrypts, request by request, on your machine.
+ *
+ * Before it seals, the library checks the gateway's sealing key: when the key's
+ * attestation token was minted, an enclave held the key's private half, and it
+ * was running an image on the signed custody list. Each answer comes back signed
+ * by the key's epoch and sealed to a result key that stays with you. What each
+ * call checks is in its own comment.
+ *
+ * **The job file is the job.** `create` writes it, and the sealed body beside it,
+ * before it sends the batch. For a result key that the library made it holds the
+ * key's private seed in the clear: whoever has the file can read the answers, and
+ * without it nobody can. On Linux and macOS both files are readable by their
+ * owner only. Windows does not keep that mode, so keep them there in a folder
+ * that only you can read.
+ *
+ * Sealed batches are a preview, and they need Node: a job file needs a file
+ * system. Importing the package in a browser goes on working. What needs Node is
+ * loaded at the first sealed call.
+ *
+ * An **unsealed** batch (`createUnsealed`) is encrypted at rest with the cloud's
+ * key service, as today's API has it. A batch says which it is in its `sealed`
+ * member.
+ */
+import type { TrustedRouter } from "./client.js";
+import { isRecord, requireRecord } from "./internal/records.js";
+import type { ReplacedBatch } from "./internal/sealed-errors.js";
+import { errorChain } from "./internal/telemetry.js";
+import { buildHeaders, metadataGetHeaders, parseRetryAfter, requestJson, type TransportContext } from "./internal/transport.js";
+import { needsVerifiedInference, verifiedInference } from "./internal/verified-inference.js";
+
+/** One request: your own name for it, and the endpoint's ordinary request body. */
+export interface BatchRequest {
+  custom_id: string;
+  body: Record<string, unknown>;
+}
+
+/** The terms of a Pool order. The preview's gateway refuses a sealed create that has them. */
+export interface BatchPool {
+  max_price: string;
+  finish_within: string;
+  on_deadline?: string;
+  min_privacy?: string;
+}
+
+/**
+ * A result key whose private half is kept elsewhere, in a hardware key store say.
+ * The job file then keeps its name and its public half only.
+ */
+export interface ExternalResultKey {
+  /** `x25519-hkdf-sha256-aes-256-gcm`. */
+  readonly suite: string;
+  readonly publicKey: Uint8Array;
+  readonly name: string;
+  /** The KEM's shared secret, 32 bytes, for an encapsulation. */
+  decapsulate(enc: Uint8Array): Uint8Array | Promise<Uint8Array>;
+}
+
+/** What a job used, as its signed summary counts it. */
+export interface SealedBatchUsage {
+  promptTokens: number;
+  completionTokens: number;
+  costMicrodollars: number;
+  isByok: boolean;
+}
+
+/** The final summary of a job, whose signature and form have been checked. Times are Unix seconds. */
+export interface SealedBatchSummary {
+  status: "completed" | "expired" | "cancelled" | "failed";
+  count: number;
+  completed: number;
+  failed: number;
+  createdAt: number;
+  finalizedAt: number;
+  endedAt: number;
+  usage: SealedBatchUsage;
+}
+
+/** What the job file says of the job. */
+export type SealedBatchState = "sealed" | "accepted" | "refused";
+
+/** What a read of the job found. */
+export interface SealedBatchStatus {
+  id: string;
+  state: SealedBatchState;
+  /**
+   * The signed summary's status once the job has ended. Before that it is the
+   * gateway's word, which nothing signs.
+   */
+  status: string | null;
+  /** The job has ended, and its signed summary verified. */
+  ended: boolean;
+  /** The gateway's word as it gave it: not signed, and unchecked. */
+  requestCounts: unknown;
+  summary: SealedBatchSummary | null;
+  /** This read carried a receipt that verified. */
+  receiptVerified: boolean;
+  /** For a job made with `replaces`: what was found of the batch that it replaces. */
+  replaced: ReplacedBatch | null;
+  /** The server's hint for the next read, in seconds. */
+  retryAfter: number | null;
+}
+
+/** One answer, verified and opened. */
+export interface SealedBatchResult {
+  /** The request's position, from 0. */
+  index: number;
+  customId: string | null;
+  response: unknown;
+  error: unknown;
+  /** Names the run of a Pool order that gave the answer. Otherwise it is empty. */
+  run: string;
+  /** The answer as it opened. `customId`, `response` and `error` are read from it. */
+  plaintext: Uint8Array;
+}
+
+/** How long a call may go on asking. */
+export interface SealedBatchCallOptions {
+  /**
+   * Milliseconds from the call's start within which a request may start. The
+   * first is always made, and one under way is not cut short.
+   */
+  timeout?: number;
+  /** Ends the call, and the request under way. The job file stays as it is. */
+  signal?: AbortSignal;
+}
+
+export interface StoredSealedBatch extends SealedBatchCallOptions {
+  jobFile: string | URL;
+  resultKey?: ExternalResultKey;
+}
+
+export interface NewSealedBatch extends StoredSealedBatch {
+  endpoint: string;
+  model: string;
+  requests: Iterable<BatchRequest>;
+  /** Leave it unset: the preview's gateway refuses a sealed create that has one (`sealed_pool_unavailable`). */
+  pool?: BatchPool;
+  /** False leaves the `custom_id` list out of the job file. */
+  keepCustomIds?: boolean;
+  /** The job file of a batch whose requests these are, sealed again on your word. */
+  replaces?: string | URL;
+}
+
+export interface UnsealedBatch {
+  endpoint: string;
+  model: string;
+  requests: Iterable<BatchRequest>;
+  pool?: BatchPool;
+}
+
+// --- between this module and the engine, internal/sealed-engine.ts -------------------------
+
+/** A request of a sealed call. */
+export interface SealedRequest {
+  method: "GET" | "POST";
+  /** The path under the API host's root. */
+  path: string;
+  headers?: Record<string, string>;
+  /** A create's stored body, which is ASCII. */
+  body?: string;
+  /** The model of a create, which a caller's gateway policy goes by. */
+  model?: string;
+  /** The key that this request goes with. Without one it is the client's at that moment. */
+  apiKey?: string;
+  /** No credential goes with it, and nothing but the status of an answer other than 200 is read. */
+  anonymous?: true;
+  /** Read no further once the body is longer. */
+  limit?: number;
+}
+
+/** No answer came. `failure` names the kind of failure and quotes nothing of it. */
+export interface NoAnswer {
+  failure: string;
+}
+
+export interface RawAnswer {
+  status: number;
+  /** The server's hint, in seconds. */
+  retryAfter: number | null;
+  chunks: Uint8Array[];
+}
+
+/** What one call of a sealed method brings with it. */
+export interface SealedCall {
+  /** The client's API key as the call found it, which a create belongs to and goes with. */
+  apiKey: string | null;
+  apiKeyNow: () => string | null;
+  send: (request: SealedRequest) => Promise<RawAnswer | NoAnswer>;
+  signal: AbortSignal | null;
+  /** How long after the call began another request may start, in milliseconds. */
+  timeout: number;
+  resultKey: ExternalResultKey | null;
+}
+
+/** A job file that the engine opened. */
+export interface OpenedBatch {
+  id: string;
+  suite: string;
+  resultSuite: string;
+  state: () => SealedBatchState;
+  refresh: (call: SealedCall) => Promise<SealedBatchStatus>;
+  wait: (call: SealedCall) => Promise<SealedBatchStatus>;
+  results: (call: SealedCall) => AsyncGenerator<SealedBatchResult, void, undefined>;
+  verify: (saved: Uint8Array) => SealedBatchSummary;
+}
+
+type Engine = typeof import("./internal/sealed-engine.js");
+const isEngine = (engine: Partial<Engine>): engine is Engine => typeof engine.create === "function";
+
+// package.json leaves the engine out of a bundle for a browser.
+async function sealedEngine(): Promise<Engine> {
+  const engine: Partial<Engine> = await import("./internal/sealed-engine.js");
+  if (!isEngine(engine)) throw new Error("Sealed batches need Node: a job file needs a file system.");
+  return engine;
+}
+
+const createTimeout = 300_000;
+const readTimeout = 60_000;
+const unsealedPath = "/api/beta/batches";
+
+// --- sending ------------------------------------------------------------------------
+
+/** The batch routes and `/sealing-key` are at the API host's root. */
+const hostRoot = (client: TrustedRouter): string => client.baseUrl.replace(/\/v1$/, "");
+
+/** One request on the client's own fetch, or on a verified connection where the client has a policy for one. */
+function exchange(client: TrustedRouter, url: string, init: RequestInit): Promise<Response> {
+  return client.gatewayPolicy ? verifiedInference(url, init, client.gatewayPolicy) : client.fetch(url, init);
+}
+
+function requirePolicy(client: TrustedRouter, body: unknown): void {
+  if (!client.gatewayPolicy && needsVerifiedInference(client.baseUrl, body)) {
+    throw new Error("Private inference requires an image-pinned gatewayPolicy.");
+  }
+}
+
+/** The kind of a failure, in a word that quotes nothing of it: its system code, or its class. */
+function failureOf(error: unknown): { code: string | null; name: string } {
+  const links = errorChain(error).filter(isRecord);
+  const code = links.map((link) => link.code).find((value) => typeof value === "string" && /^[A-Z][A-Z0-9_]{1,60}$/.test(value));
+  const name = links[0]?.name;
+  return {
+    code: typeof code === "string" ? code : null,
+    name: typeof name === "string" && /^[A-Za-z]{1,60}$/.test(name) ? name : "Error",
+  };
+}
+
+/** The body, read no further than the chunk that takes it past `limit`. */
+async function bodyUpTo(response: Response, limit: number): Promise<Uint8Array[]> {
+  const reader = response.body?.getReader();
+  if (!reader) return [];
+  const chunks: Uint8Array[] = [];
+  for (let size = 0; size <= limit;) {
+    const { done, value } = await reader.read();
+    if (done) return chunks;
+    chunks.push(value);
+    size += value.length;
+  }
+  await reader.cancel();
+  return chunks;
+}
+
+function requestInit(client: TrustedRouter, request: SealedRequest): RequestInit {
+  const { method, headers, body, apiKey, anonymous } = request;
+  const shared: RequestInit = { method, redirect: "manual" };
+  if (anonymous) {
+    // Like the attestation document: nothing of the client's goes with it.
+    const plain = { ...metadataGetHeaders(), accept: "application/json", "accept-encoding": "identity" };
+    return { ...shared, headers: plain, credentials: "omit" };
+  }
+  const sent = buildHeaders(client, headers ? { headers } : {});
+  const bearer = apiKey ?? client.apiKey;
+  if (bearer) {
+    // The batch belongs to this key, whatever the client's default headers say.
+    sent.set("authorization", `Bearer ${bearer}`);
+    sent.delete("x-api-key");
+  }
+  return { ...shared, headers: sent, ...(body === undefined ? {} : { body }) };
+}
+
+/** Send one request of a sealed call. What fails on its way is no answer. */
+async function send(client: TrustedRouter, request: SealedRequest, signal: AbortSignal | null): Promise<RawAnswer | NoAnswer> {
+  const { path, model, anonymous, limit = Infinity } = request;
+  const url = hostRoot(client) + path;
+  if (!anonymous) requirePolicy(client, { model });
+  const init: RequestInit = { ...requestInit(client, request), ...(signal ? { signal } : {}) };
+  try {
+    const response = anonymous ? await client.fetch(url, init) : await exchange(client, url, init);
+    const { status, headers } = response;
+    if (anonymous && status !== 200) {
+      await response.body?.cancel();
+      return { status, retryAfter: null, chunks: [] };
+    }
+    return { status, retryAfter: parseRetryAfter(headers), chunks: await bodyUpTo(response, limit) };
+  } catch (error) {
+    signal?.throwIfAborted();
+    const { code, name } = failureOf(error);
+    // On a verified connection a refusal of the gateway is no failure of the network.
+    if (code === null && client.gatewayPolicy && !anonymous) throw error;
+    return { failure: code ?? name };
+  }
+}
+
+// --- the public surface -----------------------------------------------------------------
+
+type Given = string | URL;
+
+async function pathOf(file: Given): Promise<string> {
+  if (file instanceof URL) return (await import("node:url")).fileURLToPath(file);
+  if (typeof file !== "string" || !file) throw new TypeError("a job file is named by a path or a file URL");
+  return file;
+}
+
+function callOf(client: TrustedRouter, { timeout, signal }: SealedBatchCallOptions, usual: number,
+                resultKey: ExternalResultKey | undefined): SealedCall {
+  const allowed = timeout ?? usual;
+  if (typeof allowed !== "number" || !(allowed >= 0)) throw new TypeError("timeout must be a number of milliseconds");
+  const stop = signal ?? null;
+  return {
+    apiKey: client.apiKey, apiKeyNow: () => client.apiKey, send: (request) => send(client, request, stop),
+    signal: stop, timeout: allowed, resultKey: resultKey ?? null,
+  };
+}
+
+/** A sealed batch, by its job file. `create` and `open` give it. */
+export class SealedBatchJob {
+  readonly id: string;
+  readonly jobFile: string;
+  /** The suite that the requests are sealed with, and the one of the answers. */
+  readonly suite: string;
+  readonly resultSuite: string;
+  readonly #opened: OpenedBatch;
+  readonly #call: (options: SealedBatchCallOptions, usual: number) => SealedCall;
+
+  /** @internal */
+  constructor(client: TrustedRouter, jobFile: string, opened: OpenedBatch, resultKey?: ExternalResultKey) {
+    ({ id: this.id, suite: this.suite, resultSuite: this.resultSuite } = opened);
+    this.jobFile = jobFile;
+    this.#opened = opened;
+    this.#call = (options, usual) => callOf(client, options, usual, resultKey);
+  }
+
+  /** What the job file says now. */
+  async state(): Promise<SealedBatchState> {
+    return this.#opened.state();
+  }
+
+  /**
+   * Read the job. While it runs, `status` and `requestCounts` are the gateway's
+   * word, unsigned and unchecked, and its receipt is checked. Once it has ended,
+   * its signed summary is checked, and the status is that summary's. Whether the
+   * answers are all there, and verify, is for `results`. `timeout` is 60 seconds
+   * unless you give one.
+   */
+  async refresh(options: SealedBatchCallOptions = {}): Promise<SealedBatchStatus> {
+    return this.#opened.refresh(this.#call(options, readTimeout));
+  }
+
+  /**
+   * `refresh` until the job has ended, and give that status. Between reads the
+   * call pauses as the server suggests, for at most 60 seconds at a time. For a
+   * job made with `replaces`, each read is followed by one of the batch that it
+   * replaces.
+   */
+  async wait(options: SealedBatchCallOptions & { timeout: number }): Promise<SealedBatchStatus> {
+    return this.#opened.wait(this.#call(options, Number.NaN));
+  }
+
+  /**
+   * Every answer of the finished job, in request order, each verified and opened.
+   * Nothing is given before the signed summary and the whole set of answers have
+   * passed their checks. An answer that then does not open ends the iteration
+   * with `SealedCheckError` (check 4). Answers are opened one at a time.
+   */
+  async *results(options: SealedBatchCallOptions = {}): AsyncGenerator<SealedBatchResult, void, undefined> {
+    yield* this.#opened.results(this.#call(options, readTimeout));
+  }
+
+  /**
+   * Check, without the network, the answer to a read of the finished job that you
+   * saved as it came: the signed summary, one answer for every request, and each
+   * answer's signature. Nothing is opened.
+   */
+  async verify(saved: Uint8Array): Promise<SealedBatchSummary> {
+    return this.#opened.verify(saved);
+  }
+}
+
+/** `client.batches`: sealed batches, and unsealed ones on request. */
+export class Batches {
+  readonly #client: TrustedRouter;
+
+  /** @internal */
+  constructor(client: TrustedRouter) {
+    this.#client = client;
+  }
+
+  /**
+   * Make a sealed batch, or send a stored one again.
+   *
+   * **A new batch** needs `endpoint`, `model`, `requests` and a `jobFile` that
+   * does not exist yet. The library gets the sealing key and checks it, seals,
+   * writes the job file and the sealed body beside it (its name with `.body`),
+   * sends the create, checks the signed receipt, marks the job file accepted and
+   * removes the stored body. If a check of the key fails (`SealingKeyError`),
+   * nothing is sealed or sent, and no file is left.
+   *
+   * A create whose outcome is not known is sent again, the same bytes, while
+   * `timeout` allows (300 seconds unless you give one). After that
+   * `SealedCreateUncertainError` says that the batch may exist, and both files
+   * stay. Every attempt goes with the API key that the call began with. When the
+   * client's key has changed, nothing more is sent.
+   *
+   * **`jobFile` alone** sends the stored body of such a create again, with no new
+   * look at the sealing key.
+   *
+   * `replaces` names the job file of a batch whose requests these are, sealed
+   * again on your word: a second batch may then run and be charged beside the
+   * first. It names only a job that is not known to be accepted.
+   *
+   * A private model needs a client with an image-pinned `gatewayPolicy` even when
+   * the batch is sealed. Without one both files are kept and no create is sent.
+   */
+  create(options: NewSealedBatch): Promise<SealedBatchJob>;
+  create(options: StoredSealedBatch): Promise<SealedBatchJob>;
+  async create(options: StoredSealedBatch & Partial<NewSealedBatch>): Promise<SealedBatchJob> {
+    const { endpoint, model, requests, pool, keepCustomIds, replaces, resultKey } = options;
+    const call = callOf(this.#client, options, createTimeout, resultKey);
+    const file = await pathOf(options.jobFile);
+    const engine = await sealedEngine();
+    let created;
+    if (endpoint != null && model != null && requests != null) {
+      created = await engine.create(call, file, {
+        endpoint, model, requests, pool: pool ? { ...pool } : null, keepCustomIds: keepCustomIds ?? true,
+        replaces: replaces == null ? null : await pathOf(replaces),
+      });
+    } else if (endpoint != null || model != null || requests != null) {
+      throw new TypeError("a new sealed batch needs endpoint, model and requests; to send a stored body again, pass "
+        + "jobFile alone");
+    } else {
+      const extra = Object.entries({ pool, keepCustomIds, replaces }).filter(([, value]) => value != null);
+      if (extra.length > 0) {
+        throw new TypeError(`${extra.map(([name]) => name).join(", ")} only go with a new batch; to send a stored body `
+          + "again, pass jobFile alone");
+      }
+      created = await engine.resend(call, file);
+    }
+    return new SealedBatchJob(this.#client, file, engine.openJob(file, created.batchId), resultKey);
+  }
+
+  /** Open a job file, which is checked to hold together. No network. */
+  async open(jobFile: string | URL, { resultKey }: Pick<StoredSealedBatch, "resultKey"> = {}): Promise<SealedBatchJob> {
+    const file = await pathOf(jobFile);
+    return new SealedBatchJob(this.#client, file, (await sealedEngine()).openJob(file), resultKey);
+  }
+
+  /** Make an unsealed batch: no job file and no seal. Gives the batch object. */
+  createUnsealed({ endpoint, model, requests, pool }: UnsealedBatch): Promise<Record<string, unknown>> {
+    const body = { endpoint, model, ...(pool ? { pool } : {}), requests: [...requests] };
+    return this.#json("POST", unsealedPath, body);
+  }
+
+  /** An unsealed batch by its id, with its results once it has ended. */
+  async retrieveUnsealed(id: string): Promise<Record<string, unknown>> {
+    if (typeof id !== "string" || !/^batch_(pool_)?[0-9a-f]{32}$/.test(id)) throw new TypeError("not a batch id");
+    return this.#json("GET", `${unsealedPath}/${id}`);
+  }
+
+  async #json(method: string, path: string, body?: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const client = this.#client;
+    requirePolicy(client, body);
+    const root = hostRoot(client);
+    const context: TransportContext = {
+      fetch: (url, init) => exchange(client, String(url), init ?? {}),
+      defaultHeaders: client.defaultHeaders, apiKey: client.apiKey, workspaceId: client.workspaceId,
+      baseUrl: root, baseUrls: [root], regionAffinityPending: false, regionAffinityPromise: null,
+      regionProbeTimeout: client.regionProbeTimeout, maxRetries: client.maxRetries, regionalFailover: false,
+    };
+    return requireRecord(await requestJson(context, method, path, { _baseUrls: [root], ...(body ? { body } : {}) }));
+  }
+}

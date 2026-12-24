@@ -3,6 +3,7 @@
 // They take the header, the encapsulation, the epoch and its result-signing key
 // from the job file, and nothing from what is being checked.
 import { Buffer } from "node:buffer";
+import type { SealedBatchSummary } from "../batches.js";
 import { SealedCheckError, SealedFormatError } from "./sealed-errors.js";
 import {
   answerInfo, answerMessage, checkHex, computeBatchId, decodeBase64, FINAL_SUMMARY, isPoolBatch, keptRuns,
@@ -32,26 +33,6 @@ export function batchView(held: { header: Buffer; enc: Buffer; epoch: string; si
     batchId: computeBatchId(header, enc), headerHash: sha256(header).toString("hex"),
     header, enc, epoch, signingPublic, parsed, count: parsed.count, resultSuite: parsed.resultSuite,
   };
-}
-
-/** What a job used, as its signed summary counts it. */
-export interface SealedBatchUsage {
-  promptTokens: number;
-  completionTokens: number;
-  costMicrodollars: number;
-  isByok: boolean;
-}
-
-/** The final summary of a job, whose signature and form have been checked. Times are Unix seconds. */
-export interface SealedBatchSummary {
-  status: "completed" | "expired" | "cancelled" | "failed";
-  count: number;
-  completed: number;
-  failed: number;
-  createdAt: number;
-  finalizedAt: number;
-  endedAt: number;
-  usage: SealedBatchUsage;
 }
 
 const integer = (value: Json, name: string): number => Number(value[name]);

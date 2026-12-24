@@ -117,6 +117,9 @@ function poolFields(pool: Pool | undefined) {
   };
 }
 
+// A request's base64 text, its quotes, and the comma before all but the first.
+const requestSize = (ciphertext: number, index: number) => (index === 0 ? 2 : 3) + 4 * Math.ceil(ciphertext / 3);
+
 function body(prefix: string, count: number, ciphertexts: Iterable<Uint8Array>): Buffer {
   const pieces = [prefix];
   let used = prefix.length + 2; // include ]}
@@ -127,7 +130,7 @@ function body(prefix: string, count: number, ciphertexts: Iterable<Uint8Array>):
     const size = value.length;
     if (size < 17) throw new TypeError(invalid);
     // Count the comma, quotes and padding before allocating the base64 text.
-    used += (index === 0 ? 2 : 3) + 4 * Math.ceil(size / 3);
+    used += requestSize(size, index);
     if (used > maxBody) {
       throw new RangeError("Create exceeds 10 MiB after " + index + (index === 1 ? " request" : " requests"));
     }
@@ -162,21 +165,30 @@ export function createFrame(fields: Fields) {
     owner, sealId, resultSuite, result, pool?.block ?? Buffer.alloc(0));
   if (header.length > 4096) throw new RangeError(invalid);
 
+  const prefix = (enc: Buffer): string => {
+    const seal = JSON.stringify({
+      v: 1, suite, key_id: keyId, enc: enc.toString("base64"), seal_id: sealId.toString("hex"),
+      result_key: { suite: resultSuite, public_key: result.toString("base64") }, count,
+    });
+    if (seal.length > 4096) throw new RangeError(invalid);
+    return '{"endpoint":"' + endpoint + '","model":"' + model + '","seal":' + seal
+      + (pool ? ',"pool":' + pool.json : "") + ',"requests":[';
+  };
+
   return {
     get header(): Buffer { return Buffer.from(header); },
     headerHash: digest(header),
+    /** Of requests of these sizes before they are sealed, how many fit in the body, from the first. */
+    fitting(sizes: readonly number[]): number {
+      let used = prefix(Buffer.alloc(encSize)).length + 2;
+      const over = sizes.findIndex((size, index) => (used += requestSize(size + 16, index)) > maxBody);
+      return over < 0 ? sizes.length : over;
+    },
     encode(enc: Uint8Array, ciphertexts: Iterable<Uint8Array>) {
       const raw = bytes(enc, encSize);
-      const seal = JSON.stringify({
-        v: 1, suite, key_id: keyId, enc: raw.toString("base64"), seal_id: sealId.toString("hex"),
-        result_key: { suite: resultSuite, public_key: result.toString("base64") }, count,
-      });
-      if (seal.length > 4096) throw new RangeError(invalid);
-      const prefix = '{"endpoint":"' + endpoint + '","model":"' + model + '","seal":' + seal
-        + (pool ? ',"pool":' + pool.json : "") + ',"requests":[';
       return {
         batchId: batchIdOf(header, raw, pool !== undefined),
-        body: body(prefix, count, ciphertexts),
+        body: body(prefix(raw), count, ciphertexts),
       };
     },
   };

@@ -19,10 +19,25 @@
  * This module has no imports from Node, so the package root can export it.
  */
 
+/** What a read found of the batch that a job made with `replaces` replaces. */
+export interface ReplacedBatch {
+  batchId: string;
+  /** Its job file, as `replaces` named it. */
+  jobFile: string;
+  /** Something that its epoch signed was found, so that batch was accepted. */
+  accepted: boolean;
+  /** Its job file is still there. It alone opens that batch's answers. */
+  jobFileFound: boolean;
+  /** What was found. */
+  evidence: "receipt" | "summary" | "answer" | null;
+}
+
 /** Base of the errors about a sealed batch, its key and its files. */
 export class SealedBatchError extends Error {
   /** A short stable word for the rule or the answer that stopped the call. */
   readonly reason: string;
+  /** For a job made with `replaces`, what the call found of the batch that it replaces. */
+  replaced: ReplacedBatch | null = null;
 
   constructor(message: string, reason: string) {
     super(message);
