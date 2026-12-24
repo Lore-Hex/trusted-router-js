@@ -4,19 +4,19 @@
 // epoch's key. A test gives it the answers to come, one at a time, to play an
 // instance without the epoch, one that signs with another key, a lost answer,
 // and so on.
-import { createDecipheriv } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TrustedRouter } from "../../dist/index.js";
-import { createOwner, itemAAD } from "../../dist/internal/sealed-create.js";
+import { createOwner } from "../../dist/internal/sealed-create.js";
 import { machine } from "../../dist/internal/sealed-engine.js";
 import { authenticatedDocument, checkedKey, parseCustodyList } from "../../dist/internal/sealed-evidence.js";
 import * as formats from "../../dist/internal/sealed-formats.js";
-import { beginX25519, decapsulateX25519, messageNonce, x25519Public, x25519Schedule } from "../../dist/internal/sealed-hpke.js";
+import { beginX25519, x25519Public } from "../../dist/internal/sealed-hpke.js";
 import { batchView } from "../../dist/internal/sealed-results.js";
 import { NOW } from "./sealed-authority.js";
 import { Holder } from "./sealed-evidence.js";
+import { openCreate } from "./sealed-vectors.js";
 
 const base64 = (data) => Buffer.from(data).toString("base64");
 
@@ -82,22 +82,13 @@ export class Gateway {
 
   /** Open a sealed create. The same bytes twice are one batch. */
   open(request) {
-    const { endpoint, model, pool, seal, requests } = formats.parseSealedCreate(Buffer.from(request.body));
-    const { suite, keyId, count, enc, sealId, resultSuite, resultPublic } = seal;
-    const header = formats.encodeHeader({
-      suite, keyId, endpoint, model, count, owner: this.owner(request), sealId, resultSuite, resultPublic, pool,
-    });
-    const epoch = this.epochs.find(({ recipient }) => formats.keyId(suite, x25519Public(recipient)) === keyId);
-    const { key, baseNonce } = x25519Schedule(decapsulateX25519(epoch.recipient, enc), header);
-    const opened = requests.map((sealed, index) => {
-      const decipher = createDecipheriv("aes-256-gcm", key, messageNonce(baseNonce, BigInt(index)));
-      decipher.setAAD(itemAAD(index));
-      decipher.setAuthTag(sealed.subarray(-16));
-      return Buffer.concat([decipher.update(sealed.subarray(0, -16)), decipher.final()]);
-    });
+    const { suite, key_id: named } = JSON.parse(request.body).seal;
+    const epoch = this.epochs.find(({ recipient }) => formats.keyId(suite, x25519Public(recipient)) === named);
+    const { header, enc, requests } = openCreate(request.body, this.owner(request), epoch.recipient);
+    if (requests.includes(null)) throw new Error("a request does not open");
     const view = batchView({ header, enc, epoch: epoch.epochId, signingPublic: epoch.signing.publicKey });
     if (!this.jobs.has(view.batchId)) {
-      this.jobs.set(view.batchId, { ...view, by: epoch.signing, requests: opened, ended: false });
+      this.jobs.set(view.batchId, { ...view, by: epoch.signing, requests, ended: false });
     }
     return this.jobs.get(view.batchId);
   }

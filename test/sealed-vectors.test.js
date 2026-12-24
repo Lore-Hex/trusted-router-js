@@ -2,10 +2,10 @@
 // every set in it is run here or named with the reason, and so is every case of
 // a set. A set or case that the inventory does not know fails.
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import crypto, { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { canonical, createFrame, createOwner, labelled, u64 } from "../dist/internal/sealed-create.js";
+import { canonical, createFrame, createOwner, itemAAD, labelled, u64 } from "../dist/internal/sealed-create.js";
 import { SealedCryptoUnavailableError, SealedFormatError } from "../dist/internal/sealed-errors.js";
 import {
   answerInfo, answerMessage, API_SEAL, checkRun, computeBatchId, createErrorInfo, createErrorMessage,
@@ -13,15 +13,15 @@ import {
   parseSealedCreate, readApiAnswer, readOneSpelling, rebuild, receiptMessage, refusalMessage, RETURNED_ANSWER,
   SEAL_BLOCK, SEALED_DETAIL, SIGNED_REFUSAL, summaryMessage, writeOneSpelling,
 } from "../dist/internal/sealed-formats.js";
-import { x25519FromSeed, x25519Public, x25519Schedule } from "../dist/internal/sealed-hpke.js";
+import { beginX25519, x25519FromSeed, x25519Public, x25519Schedule } from "../dist/internal/sealed-hpke.js";
 import { checkPublicHalf, publicFromSeed } from "../dist/internal/sealed-recipient.js";
 import { checkAnswers, checkSingleAnswer, checkSummary, openAnswer } from "../dist/internal/sealed-results.js";
 import {
   verifyBatchObject, verifyCreateReply, verifyDetail, verifyStoredReceipt, verifyStoredRefusal,
 } from "../dist/internal/sealed-reply.js";
 import {
-  b64, caseSets, epochId, epochs, hex, opensWith, signing, taken, takenCases, vectorBytes, vectorFiles, vectors,
-  viewOf, X25519, XWING,
+  b64, caseSets, epochId, epochs, hex, openCreate, opensWith, signing, taken, takenCases, vectorBytes, vectorFiles,
+  vectors, viewOf, X25519, XWING,
 } from "./support/sealed-vectors.js";
 
 const sha = (data) => createHash("sha256").update(data).digest();
@@ -40,8 +40,8 @@ const notRun = {
   "README.md": "the vectors' documentation",
   "deletion-marker.json": "a stored object that only the gateway reads",
   "job-file.json": "run whole by sealed-job.test.js",
-  "sealing-document.json": "for the check of the sealing key, which is not here yet",
-  "tool.json": "for the create and the reads, which are not here yet",
+  "sealing-document.json": "run whole by sealed-custody.test.js",
+  "tool.json": "run by sealed-tool-vectors.test.js",
   "primitives/hpke-rfc9180.json": "run by sealed-hpke.test.js from its own copy, which must equal it",
   "primitives/hpke-pq.json": "ML-KEM-768 and X-Wing, which this library does not carry",
   "primitives/mlkem768-accumulated.json": "ML-KEM-768, which this library does not carry",
@@ -136,6 +136,37 @@ for (const c of taken("sealing.json", "cases")) {
       parsed.count, parsed.suite, parsed.keyId, parsed.sealId, parsed.resultSuite, parsed.resultPublic]);
     assert.deepEqual(body.seal.enc, b64(c.enc_b64));
   });
+  // The library seals to X25519, and it seals and opens nothing for X-Wing.
+  if (c.recipient.suite !== X25519) continue;
+  test(`create body sealed again with its randomness: ${c.name}`, (t) => {
+    const { endpoint, model, seal } = parseSealedCreate(Buffer.from(c.create_body_json));
+    const { suite, keyId, count, sealId, resultSuite, resultPublic } = seal;
+    const { pool } = JSON.parse(c.create_body_json); // as it was sent, without the defaults
+    const frame = createFrame({
+      suite, keyId, endpoint, model, count, owner: c.owner, sealId, resultSuite, resultPublic, ...(pool ? { pool } : {}),
+    });
+    assert.equal(frame.header.toString("hex"), c.info_hex);
+    t.mock.method(crypto, "randomBytes", (size) => {
+      assert.equal(size, 32);
+      return hex(c.sender_randomness.ikm_e_hex);
+    });
+    const sender = beginX25519(b64(c.recipient.public_b64), frame.header);
+    const sealed = c.requests.map(({ index, plaintext, aad_hex: aad }) => {
+      assert.equal(itemAAD(index).toString("hex"), aad);
+      return sender.seal(itemAAD(index), Buffer.from(plaintext));
+    });
+    assert.deepEqual(frame.fitting(c.requests.map(({ plaintext }) => Buffer.byteLength(plaintext))), c.requests.length);
+    const { batchId, body } = frame.encode(sender.enc, sealed);
+    assert.deepEqual([batchId, body.toString()], [c.batch_id, c.create_body_json]);
+  });
+  test(`bodies that must not open: ${c.name}`, () => {
+    const opened = (raw, owner) => openCreate(raw, owner, hex(c.recipient.private_hex)).requests;
+    assert.deepEqual(opened(c.create_body_json, c.owner).map(String), c.requests.map(({ plaintext }) => plaintext));
+    assert.equal(c.bodies_that_must_not_open.length, 12);
+    for (const { variant, owner, body_json: raw, expect } of c.bodies_that_must_not_open) {
+      assert.deepEqual({ opens: false, first_failing_index: opened(raw, owner).indexOf(null) }, expect, variant);
+    }
+  });
 }
 for (const entry of taken("sealing.json", "bodies_that_are_refused")) {
   test(`create body refused: ${entry.variant}`, () => {
@@ -180,6 +211,38 @@ for (const c of taken("receipt-refusal-detail.json", "cases")) {
       assert.equal(b64(refusal.job_file_refusal_b64).toString(), refusal.json);
       assert.equal(verifyStoredRefusal(view, refusal.job_file_refusal_b64).reason, refusal.reason);
     }
+    // As a receipt is handed on, and as each part comes inside an answer.
+    const { stored_receipt: stored } = c;
+    for (const raw of [stored.handed_on_json, stored.handed_on_out_of_order_json]) {
+      assert.deepEqual(verifyCreateReply(createOf(view), 200, Buffer.from(raw)), { kind: "receipt", receipt });
+    }
+    for (const refusal of c.refusals) {
+      for (const raw of [refusal.answer_409_json, refusal.answer_409_out_of_order_json]) {
+        assert.deepEqual(verifyCreateReply(createOf(view), 409, Buffer.from(raw)),
+          { kind: "holder-refusal", reason: refusal.reason, refusal: refusal.job_file_refusal_b64 });
+      }
+    }
+    const outcome = (status, raw) => {
+      try {
+        verifyCreateReply(createOf(view), status, Buffer.from(raw));
+        return { accepted: true };
+      } catch (error) {
+        if (!(error instanceof SealedFormatError)) throw error;
+        return { accepted: false, reason: error.reason };
+      }
+    };
+    for (const entry of c.handed_on_that_must_not_be_accepted) {
+      assert.deepEqual(outcome(200, entry.handed_on_json), entry.expect, entry.variant);
+    }
+    for (const entry of c.answers_with_a_member_given_twice) {
+      assert.deepEqual(outcome(entry.answer === "409" ? 409 : 200, entry.json), entry.expect, entry.variant);
+    }
+    for (const entry of c.refusal_signatures_that_must_not_verify) {
+      const checked = { ...view, batchId: entry.batch_id, headerHash: entry.header_hash_hex, signingPublic: signing[entry.signing_key] };
+      const raw = JSON.stringify({ batch_id: entry.batch_id, epoch: epochId, reason: entry.reason, sig: entry.sig_b64 });
+      assert.throws(() => verifyStoredRefusal(checked, Buffer.from(raw).toString("base64")),
+        { reason: "refusal_signature" }, entry.variant);
+    }
     for (const entry of c.refusals_that_must_not_be_accepted) {
       const checked = viewOf(c.this_batch, entry.signing_key);
       assert.throws(() => verifyStoredRefusal(checked, Buffer.from(entry.json).toString("base64")),
@@ -190,6 +253,9 @@ for (const c of taken("receipt-refusal-detail.json", "cases")) {
     const { validation_detail: detail } = c;
     const raw = Buffer.from(detail.detail_json);
     const { enc, ciphertext } = JSON.parse(raw);
+    for (const answer of [detail.answer_400_json, detail.answer_400_out_of_order_json]) {
+      assert.equal(verifyCreateReply(createOf(view), 400, Buffer.from(answer)).kind, "signed-detail");
+    }
     assert.equal(createErrorInfo(view.batchId, view.headerHash).toString("hex"), detail.info_hex);
     assert.equal(createErrorMessage(view.batchId, view.headerHash, b64(enc), b64(ciphertext)).toString("hex"),
       detail.signature_message_hex);

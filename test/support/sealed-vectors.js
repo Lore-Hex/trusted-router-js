@@ -2,9 +2,12 @@
 // (sealed-batches.source.json names the commit and each file's SHA-256).
 // `taken` records the cases that a test runs, for the inventory in
 // sealed-vectors.test.js.
+import { createDecipheriv } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
-import { openX25519 } from "../../dist/internal/sealed-hpke.js";
+import { itemAAD } from "../../dist/internal/sealed-create.js";
+import { decapsulateX25519, messageNonce, openX25519, x25519Schedule } from "../../dist/internal/sealed-hpke.js";
 import { SealedFormatError } from "../../dist/internal/sealed-errors.js";
+import { encodeHeader, parseSealedCreate } from "../../dist/internal/sealed-formats.js";
 import { batchView } from "../../dist/internal/sealed-results.js";
 
 const root = new URL("../fixtures/sealed-batches/", import.meta.url);
@@ -72,3 +75,26 @@ export const opensWith = (raw) => async (enc, info, ciphertext) => {
     throw new SealedFormatError("hpke_open");
   }
 };
+
+/**
+ * What the gateway makes of a sealed create: the header that the body gives
+ * with an owner, and each request, or null for one that does not open. Request
+ * i is the i-th message of one HPKE context.
+ */
+export function openCreate(raw, owner, recipient) {
+  const { endpoint, model, pool, seal, requests } = parseSealedCreate(Buffer.from(raw));
+  const { suite, keyId, count, enc, sealId, resultSuite, resultPublic } = seal;
+  const header = encodeHeader({ suite, keyId, endpoint, model, count, owner, sealId, resultSuite, resultPublic, pool });
+  const { key, baseNonce } = x25519Schedule(decapsulateX25519(recipient, enc), header);
+  const open = (sealed, index) => {
+    const decipher = createDecipheriv("aes-256-gcm", key, messageNonce(baseNonce, BigInt(index)));
+    decipher.setAAD(itemAAD(index));
+    decipher.setAuthTag(sealed.subarray(-16));
+    try {
+      return Buffer.concat([decipher.update(sealed.subarray(0, -16)), decipher.final()]);
+    } catch {
+      return null;
+    }
+  };
+  return { header, enc, requests: requests.map(open) };
+}
