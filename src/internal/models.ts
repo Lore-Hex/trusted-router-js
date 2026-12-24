@@ -109,7 +109,7 @@ export class ProviderPreferences {
     if (dataCollection !== null && !["allow", "deny"].includes(String(dataCollection).toLowerCase())) {
       throw new TypeError("dataCollection must be allow or deny");
     }
-    if (minPrivacy !== null && !["any", "no_store", "zdr", "confidential", "e2e", "e2ee"].includes(String(minPrivacy).toLowerCase())) {
+    if (minPrivacy !== null && !["any", "no_store", "zdr", "verified", "confidential", "e2e", "e2ee"].includes(String(minPrivacy).toLowerCase())) {
       throw new TypeError("unsupported minPrivacy");
     }
     if (jurisdiction !== null && String(jurisdiction).toLowerCase() !== "us") {
@@ -138,6 +138,10 @@ export class ProviderPreferences {
 
   static confidential() {
     return new ProviderPreferences({ minPrivacy: "confidential", dataCollection: "deny" });
+  }
+
+  static verified() {
+    return new ProviderPreferences({ minPrivacy: "verified", dataCollection: "deny" });
   }
 
   static usOnly() {
