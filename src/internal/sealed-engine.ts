@@ -26,7 +26,7 @@ import {
 } from "./sealed-formats.js";
 import { beginX25519 } from "./sealed-hpke.js";
 import {
-  bodyFileName, errorCode as systemCode, isOneFile, jobFileBytes, neverSent, NewFile, placeOf, placeOfJob, readJobFile,
+  bodyFileName, emptyFile, errorCode as systemCode, isOneFile, jobFileBytes, NewFile, placeOf, placeOfJob, readJobFile,
   readRegularFile, removeCheckedFile, syncFolder, updateJobFile, writeNewJobFile, type JobFile, type JobPlace, type Replaces,
   type ResultKeyRecord,
 } from "./sealed-job.js";
@@ -353,7 +353,7 @@ export async function create(call: SealedCall, place: JobPlace, batch: NewBatch)
   for (const taken of [place.file, place.body]) {
     if (!fs.existsSync(taken)) continue;
     const info = infoOf(taken);
-    if (info?.isFile() && info.size === 0n) throw neverSent(taken, place);
+    if (info?.isFile() && info.size === 0n) throw emptyFile(taken, place);
     throw new SealedJobFileError(`${path.basename(taken)} exists already; a new batch needs new files (to send a `
       + "stored body again, pass the job file alone)", "job_file_exists", taken === place.file ? place.given : taken);
   }

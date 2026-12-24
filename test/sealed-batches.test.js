@@ -5,7 +5,7 @@ import fs, {
   existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import http from "node:http";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
@@ -419,6 +419,13 @@ test("a job stays in the folder that it was made in, wherever a link or the proc
   assert.deepEqual([beside.jobFile, await beside.state()], ["j.json", "accepted"]);
 });
 
+/** The error for an empty file. It promises nothing: whether the batch was sent, and the files can go, hangs on an "if". */
+const isEmpty = (path, name = basename(path)) => (error) => {
+  const [said, ...rest] = error.message.split(/(?<=\.) /);
+  assert.equal(said, `${name} is empty, and nothing in it says why.`);
+  assert.deepEqual(rest.map((sentence) => sentence.split(" ", 5).join(" ")), ["If a new batch was", "If the file may ever"]);
+  return refusal("SealedJobFileError", "job_file_empty", { path })(error);
+};
 const noLinks = (t) => t.mock.method(fs, "linkSync", () => { throw Object.assign(new Error("unit"), { code: "ENOTSUP" }); });
 
 test("where there are no hard links, what an ended create left is empty, and nothing of it was sent", async (t) => {
@@ -442,21 +449,41 @@ test("where there are no hard links, what an ended create left is empty, and not
   rmSync(file());
   gateway.seen.length = 0;
 
-  const unsent = (name) => refusal("SealedJobFileError", "job_file_empty", { path: file() },
-    new RegExp(`^${name.replaceAll(".", "\\.")} is empty: .*no request of that create left`));
-  writeFileSync(body(), "");
-  await assert.rejects(create(), unsent("orders.sealed.body"));
-  await assert.rejects(client.batches.open(file()), refusal("SealedJobFileError", "job_file_missing", { path: file() }));
-  writeFileSync(body(), "{}");
-  writeFileSync(file(), "");
-  for (const call of [
+  // Of an empty body alone only a new batch knows, since a job is found by its job file.
+  const [fresh, ...stored] = [
     () => create(), () => client.batches.create({ jobFile: file() }), () => client.batches.open(file()),
     () => create({ jobFile: file("second.json"), replaces: file() }),
-  ]) await assert.rejects(call, unsent("orders.sealed.json"));
-  assert.deepEqual([gateway.asked, readdirSync(dir)], [[], ["orders.sealed.body", "orders.sealed.json"]]);
-  // Both can go, as the error says, and the name is free.
-  for (const name of [file(), body()]) rmSync(name);
+  ];
+  writeFileSync(body(), "");
+  await assert.rejects(fresh, isEmpty(file(), "orders.sealed.body"));
+  for (const call of stored) await assert.rejects(call, refusal("SealedJobFileError", "job_file_missing", { path: file() }));
+  // An empty job file is the same to all, with a body beside it and without one.
+  writeFileSync(file(), "");
+  writeFileSync(body(), "{}");
+  for (const call of [fresh, ...stored]) await assert.rejects(call, isEmpty(file()));
+  rmSync(body());
+  for (const call of [fresh, ...stored]) await assert.rejects(call, isEmpty(file()));
+  assert.deepEqual([gateway.asked, readdirSync(dir)], [[], ["orders.sealed.json"]]);
+  // Here a create did leave it, so the name can go, and is free again.
+  rmSync(file());
   assert.equal(await (await create()).state(), "accepted");
+});
+
+test("an empty file that may have held a job is not said to be of a batch that was never sent, and nothing is touched", async (t) => {
+  const { gateway, again, clientOf, dir, file } = await uncertainJob(t);
+  // The gateway stored this batch. Something else then cut its job file short.
+  writeFileSync(file(), "");
+  assert.equal(gateway.jobs.size, 1);
+  for (const call of [() => clientOf().batches.open(file()), again]) await assert.rejects(call, isEmpty(file()));
+  // An empty file of someone else's beside a working job that has the name of its body.
+  const job = await clientOf().batches.create({ ...wire, requests: orders, jobFile: file("old.body") });
+  writeFileSync(file("old.json"), "");
+  const contents = () => readdirSync(dir).map((name) => [name, readFileSync(join(dir, name), "latin1")]);
+  const before = contents();
+  assert.deepEqual(before.map(([name]) => name), ["old.body", "old.json", "orders.sealed.body", "orders.sealed.json"]);
+  await assert.rejects(clientOf().batches.open(file("old.json")), isEmpty(file("old.json")));
+  assert.deepEqual(contents(), before);
+  assert.equal((await job.refresh()).state, "accepted");
 });
 
 for (const [name, second] of [["the body", false], ["the job file", true]]) {

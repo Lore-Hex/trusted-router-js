@@ -220,11 +220,18 @@ export function syncFolder(file: string): unknown {
 const existsAlready = (file: string) =>
   new SealedJobFileError(`${path.basename(file)} exists already; it is not replaced`, "job_file_exists", file);
 
-/** For a file that a create left empty (see `giveName`): that create had sent nothing yet. */
-export function neverSent(empty: string, { given, file, body }: JobPlace): SealedJobFileError {
-  return new SealedJobFileError(`${path.basename(empty)} is empty: a create that ended before it had put its files in `
-    + "place left it so, and no request of that create left. Unless it is still at work, "
-    + `${path.basename(file)} and ${path.basename(body)} can both be deleted`, "job_file_empty", given);
+/**
+ * For an empty file at one of the two names. A create that ended early can leave
+ * one (see `giveName`), and then it had sent nothing. A copy that broke off, or a
+ * full disk, can leave one of a job that exists. The file does not say which, so
+ * the caller is told both.
+ */
+export function emptyFile(empty: string, { given, file, body }: JobPlace): SealedJobFileError {
+  return new SealedJobFileError(`${path.basename(empty)} is empty, and nothing in it says why. If a new batch was being `
+    + "made at this name when its process ended, and nothing else has touched the file, nothing of that batch was sent, "
+    + `and ${path.basename(file)} and ${path.basename(body)} can both go. If the file may ever have held a job (a copy `
+    + "that broke off, a disk that was full, a name used before), keep both files and look for a copy first.",
+  "job_file_empty", given);
 }
 
 // Give a written file its name, which fails if anything is there: a hard link,
@@ -673,8 +680,8 @@ export function readJobFile(place: JobPlace, expected: string | null = null): Jo
       throw new SealedJobFileError("the job file is too large", "job_file_invalid", given);
     case "read":
   }
-  // A job that was open already had its file, so for that one an empty file says nothing of what was sent.
-  if (read.data.length === 0 && expected === null) throw neverSent(file, place);
+  // A job that was open already had its file, so for that one an empty file is no job file any more.
+  if (read.data.length === 0 && expected === null) throw emptyFile(file, place);
   try {
     const job = decodeJobFile(read.data);
     if (expected !== null && job.batchId !== expected) {

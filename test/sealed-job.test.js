@@ -301,11 +301,15 @@ test("a job file that another program changes again and again is left to it", (t
   assert.deepEqual([saved, read(file), fs.readdirSync(directory)], [10, versions[0], ["orders.sealed.json"]]);
 });
 
-test("an empty file is one that a create left before it sent anything, except to a job that was open", (t) => {
+test("an empty job file is named as one, and what it means is for the caller to know, except for a job that was open", (t) => {
   const file = join(folder(t), "orders.sealed.json");
   fs.writeFileSync(file, "");
-  assert.throws(() => read(file), { name: "SealedJobFileError", reason: "job_file_empty", path: file,
-    message: /^orders\.sealed\.json is empty: .* no request of that create left\..*orders\.sealed\.json and orders\.sealed\.body can both be deleted$/ });
+  // The whole text: that nothing was sent, and that the files can go, is said on one condition only.
+  const message = "orders.sealed.json is empty, and nothing in it says why. If a new batch was being made at this name "
+    + "when its process ended, and nothing else has touched the file, nothing of that batch was sent, and "
+    + "orders.sealed.json and orders.sealed.body can both go. If the file may ever have held a job (a copy that broke "
+    + "off, a disk that was full, a name used before), keep both files and look for a copy first.";
+  assert.throws(() => read(file), { name: "SealedJobFileError", reason: "job_file_empty", path: file, message });
   assert.throws(() => read(file, sealed().batchId), { reason: "job_file_invalid", message: /not JSON/ });
 });
 

@@ -627,9 +627,17 @@ Let one program at a time work on a job file. Each change is made to what the fi
 says at that moment, so an acceptance or a receipt that another program saved is
 kept, but nothing locks the file. If syncing the folder of the files to its disk
 fails, `create` sends nothing (`folder_not_synced`); where the system has no such
-sync, as on Windows, it goes on. On a file system without hard links, a create that
-ended before it had sent anything can leave an empty file at one of the two names: a
-call then says so (`job_file_empty`), and both can be deleted.
+sync, as on Windows, it goes on.
+
+A file system without hard links can be left with an empty file at one of the two
+names, when a process ends while its `create` puts the files in place. Every call
+that is given an empty job file says so (`job_file_empty`), whether or not there is
+a body beside it. An empty body alone is noticed by a new `create` only: to every
+other call there is no job file (`job_file_missing`). What an empty file means only
+you can know. If a new batch was being made at that name when its process ended, and
+nothing else has touched the file, nothing of that batch was sent, and both names can
+go. If the file may ever have held a job (a copy that broke off, a disk that was
+full, a name used before), keep both files and look for a copy first.
 
 What each call checks before it returns anything:
 
