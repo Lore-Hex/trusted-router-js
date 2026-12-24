@@ -1,9 +1,13 @@
 // Sealed batches from the create to its outcome, against a stand-in gateway.
 import assert from "node:assert/strict";
-import fs, { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs, {
+  existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { signingPair } from "./support/sealed-evidence.js";
+import { folderFails, meanwhile } from "./support/sealed-files.js";
 import { caller, lost, orders, refusal, refuse, reply, unknownSeal, wire, world } from "./support/sealed-gateway.js";
 
 const other = signingPair();
@@ -325,6 +329,122 @@ test("a file that appears while the key is checked is not written over", async (
   await assert.rejects(create(), refusal("SealedJobFileError", "job_file_exists"));
   assert.deepEqual([readdirSync(dir), readFileSync(body(), "utf8")], [["orders.sealed.body"], "mine"]);
   assert.ok(!gateway.asked.includes(createPath));
+});
+
+// --- where the files are, and what a system cannot do with them -------------------------
+
+test("a path that goes through a link and `..` names the same folder for both files", async (t) => {
+  const { gateway, create, client, dir, stored } = world(t);
+  mkdirSync(join(dir, "data/child"), { recursive: true });
+  symlinkSync("data/child", join(dir, "current"));
+  const given = `${dir}/current/../j.json`; // in data, for the system
+  gateway.createAnswers.push((request) => { gateway.open(request); return lost(); }, lost, lost);
+  await assert.rejects(create({ jobFile: given, timeout: 0 }), uncertain("no_answer", { jobFile: given }));
+  assert.deepEqual([readdirSync(dir), readdirSync(join(dir, "data"))], [["current", "data"], ["child", "j.body", "j.json"]]);
+  // The stored body is found again by the same path, and by the one that the system has.
+  for (const jobFile of [given, join(dir, "data/j.json")]) {
+    await assert.rejects(client.batches.create({ jobFile, timeout: 0 }), uncertain("no_answer", { jobFile }));
+    assert.equal(gateway.seen.at(-1).body, gateway.seen[1].body);
+  }
+  assert.equal(gateway.seen.length, 4);
+  const job = await client.batches.open(given);
+  assert.deepEqual([job.jobFile, await job.state()], [given, "sealed"]);
+  assert.equal((await job.refresh()).state, "accepted");
+  assert.deepEqual([stored("data/j.json").state, readdirSync(join(dir, "data"))], ["accepted", ["child", "j.json"]]);
+});
+
+test("a job stays in the folder that it was made in, wherever a link or the process goes", async (t) => {
+  const { create, client, dir } = world(t);
+  for (const name of ["first", "second"]) mkdirSync(join(dir, name));
+  const link = join(dir, "current");
+  symlinkSync("first", link);
+  const job = await create({ jobFile: join(link, "j.json") });
+  rmSync(link);
+  symlinkSync("second", link);
+  assert.equal((await job.refresh()).state, "accepted");
+  const here = process.cwd();
+  process.chdir(join(dir, "first"));
+  let beside;
+  try {
+    beside = await client.batches.open("j.json");
+  } finally {
+    process.chdir(here);
+  }
+  assert.deepEqual([beside.jobFile, await beside.state()], ["j.json", "accepted"]);
+});
+
+const noLinks = (t) => t.mock.method(fs, "linkSync", () => { throw Object.assign(new Error("unit"), { code: "ENOTSUP" }); });
+
+test("where there are no hard links, what an ended create left is empty, and nothing of it was sent", async (t) => {
+  const { gateway, create, client, dir, file, body } = world(t);
+  noLinks(t);
+  // What is there when a file is about to take its name: a process can end here.
+  const sizes = () => readdirSync(dir).filter((name) => !name.endsWith(".tmp"))
+    .map((name) => [name, statSync(join(dir, name)).size > 0]);
+  const steps = [];
+  const { renameSync: rename } = fs;
+  const renames = t.mock.method(fs, "renameSync", (from, to) => {
+    steps.push([sizes(), gateway.asked]);
+    rename(from, to);
+  });
+  await create();
+  assert.deepEqual(steps.slice(0, 2), [
+    [[["orders.sealed.body", false]], [keyPath]],
+    [[["orders.sealed.body", true], ["orders.sealed.json", false]], [keyPath]],
+  ]);
+  renames.mock.restore();
+  rmSync(file());
+  gateway.seen.length = 0;
+
+  const unsent = (name) => refusal("SealedJobFileError", "job_file_empty", { path: file() },
+    new RegExp(`^${name.replaceAll(".", "\\.")} is empty: .*no request of that create left`));
+  writeFileSync(body(), "");
+  await assert.rejects(create(), unsent("orders.sealed.body"));
+  await assert.rejects(client.batches.open(file()), refusal("SealedJobFileError", "job_file_missing", { path: file() }));
+  writeFileSync(body(), "{}");
+  writeFileSync(file(), "");
+  for (const call of [
+    () => create(), () => client.batches.create({ jobFile: file() }), () => client.batches.open(file()),
+    () => create({ jobFile: file("second.json"), replaces: file() }),
+  ]) await assert.rejects(call, unsent("orders.sealed.json"));
+  assert.deepEqual([gateway.asked, readdirSync(dir)], [[], ["orders.sealed.body", "orders.sealed.json"]]);
+  // Both can go, as the error says, and the name is free.
+  for (const name of [file(), body()]) rmSync(name);
+  assert.equal(await (await create()).state(), "accepted");
+});
+
+for (const [name, second] of [["the body", false], ["the job file", true]]) {
+  test(`when ${name} has its name and the folder cannot be synced, nothing is sent and the job stays`, async (t) => {
+    const { gateway, create, client, dir, file, stored } = world(t);
+    const failing = folderFails(t, "EIO", () => existsSync(file()) === second);
+    await assert.rejects(create(), refusal("SealedCreateError", "folder_not_synced",
+      { outcome: "stopped", jobFile: file(), statusCode: null }, /could not be synced \(EIO\).* Nothing was sent\. .*create\(\{ jobFile \}\) sends/));
+    assert.deepEqual([gateway.asked, readdirSync(dir), stored().state], [[keyPath], ["orders.sealed.body", "orders.sealed.json"], "sealed"]);
+    failing.mock.restore();
+    assert.equal(await (await client.batches.create({ jobFile: file() })).state(), "accepted");
+    assert.deepEqual(gateway.asked, [keyPath, createPath]);
+  });
+}
+
+test("a stored body is sent again only once its folder is synced", async (t) => {
+  const { gateway, again, file } = await uncertainJob(t);
+  const failing = folderFails(t, "ENOSPC");
+  await assert.rejects(again(), refusal("SealedCreateError", "folder_not_synced", { outcome: "stopped", jobFile: file() },
+    /\(ENOSPC\).* This call sent nothing\./));
+  assert.equal(gateway.asked.length, 2);
+  failing.mock.restore();
+  assert.equal(await (await again()).state(), "accepted");
+});
+
+test("a create goes on where the system cannot sync a folder, and once an answer has come", async (t) => {
+  const first = world(t);
+  const missing = folderFails(t, "EINVAL");
+  assert.equal(await (await first.create()).state(), "accepted");
+  missing.mock.restore();
+  const second = world(t);
+  second.gateway.onCreate = () => { folderFails(t, "EIO"); };
+  assert.equal(await (await second.create()).state(), "accepted");
+  assert.deepEqual(readdirSync(second.dir), ["orders.sealed.json"]);
 });
 
 for (const [name, reason, change] of [
@@ -774,6 +894,40 @@ test("a job accepted meanwhile by another process is not moved back", async (t) 
     assert.equal(await job.state(), "accepted");
     assert.ok(stored().receipt);
   }
+});
+
+test("an acceptance that another program saves while a refusal is written is not moved back", async (t) => {
+  const { gateway, again, stored, dir, file, body } = await uncertainJob(t);
+  const [opened] = gateway.jobs.values();
+  const { body: _, ...rest } = stored();
+  const accepted = JSON.stringify({ ...rest, state: "accepted", receipt: gateway.seal(opened).receipt });
+  gateway.createAnswers.push((request) => gateway.refusal(request));
+  gateway.readAnswers.push(() => {
+    meanwhile(t, () => {
+      writeFileSync(file(), accepted);
+      rmSync(body());
+    });
+    return refuse(404, "not_found");
+  });
+  assert.equal(await (await again()).state(), "accepted");
+  assert.deepEqual([readFileSync(file(), "utf8"), readdirSync(dir)], [accepted, ["orders.sealed.json"]]);
+});
+
+test("a refusal that another program saves while an acceptance is written gives way to it", async (t) => {
+  const { gateway, again, stored, file, dir } = await uncertainJob(t);
+  const sealed = readFileSync(file());
+  gateway.createAnswers.push((request) => gateway.refusal(request));
+  gateway.readAnswers.push(() => refuse(404, "not_found"));
+  await assert.rejects(again(), refusal("SealedCreateRefusedError", "sealing_key_expired"));
+  const refused = readFileSync(file());
+  writeFileSync(file(), sealed);
+  gateway.createAnswers.push((request) => {
+    meanwhile(t, () => { writeFileSync(file(), refused); });
+    return gateway.accept(request);
+  });
+  assert.equal(await (await again()).state(), "accepted");
+  const { receipt, refusal: kept } = stored();
+  assert.deepEqual([typeof receipt, kept, readdirSync(dir)], ["string", undefined, ["orders.sealed.json"]]);
 });
 
 test("a job file that now holds another batch is not written", async (t) => {

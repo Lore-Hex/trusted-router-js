@@ -9,10 +9,11 @@ import { inspect } from "node:util";
 import { SealedCryptoUnavailableError, SealedJobFileError } from "../dist/internal/sealed-errors.js";
 import { answerInfo, computeBatchId } from "../dist/internal/sealed-formats.js";
 import {
-  bodyFileName, bodyPath, decodeJobFile, encodeJobFile, jobFileBytes, NewFile, readJobFile, readRegularFile,
-  removeCheckedFile, replaceJobFile, writeNewFile,
+  bodyFileName, decodeJobFile, encodeJobFile, jobFileBytes, NewFile, placeOf, placeOfJob, readJobFile, readRegularFile,
+  removeCheckedFile, syncFolder, updateJobFile, writeNewJobFile,
 } from "../dist/internal/sealed-job.js";
 import { openWithSeed } from "../dist/internal/sealed-recipient.js";
+import { meanwhile } from "./support/sealed-files.js";
 import { b64, hex, opensWith, vectors, X25519 } from "./support/sealed-vectors.js";
 
 const { cases } = vectors("job-file.json");
@@ -148,19 +149,47 @@ const folder = (t) => {
 };
 const modeOf = (file) => fs.statSync(file).mode & 0o777;
 const fails = (code) => () => { throw Object.assign(new Error("not here"), { code }); };
+const writeNew = (file, text) => writeNewJobFile(placeOf(file), Buffer.from(text));
+const read = (file, expected) => readJobFile(placeOf(file), expected);
 
-test("the body file sits beside the job file", () => {
+test("the body file sits beside the job file", (t) => {
   assert.equal(bodyFileName("/x/orders.sealed.json"), "orders.sealed.body");
   assert.equal(bodyFileName("orders"), "orders.body");
-  assert.equal(bodyPath("/x/orders.sealed.json"), join("/x", "orders.sealed.body"));
+  const directory = fs.realpathSync(folder(t));
+  const file = join(directory, "orders.sealed.json");
+  assert.deepEqual(placeOf(file), { given: file, file, body: join(directory, "orders.sealed.body") });
+});
+
+test("the system says where a job file is, and the caller's spelling is kept for what is shown", (t) => {
+  const directory = fs.realpathSync(folder(t));
+  fs.mkdirSync(join(directory, "data/child"), { recursive: true });
+  fs.symlinkSync("data/child", join(directory, "current"));
+  const given = `${directory}/current/../orders.json`; // which is in data, as every system call has it
+  assert.deepEqual(placeOf(given), { given, file: join(directory, "data/orders.json"), body: join(directory, "data/orders.body") });
+  fs.writeFileSync(join(directory, "data/orders.json"), "mine");
+  assert.throws(() => writeNew(given, "first"), { reason: "job_file_exists", path: given });
+  const [here, there] = [process.cwd(), join(directory, "data")];
+  process.chdir(there);
+  try {
+    assert.deepEqual(placeOf("orders.json"), { given: "orders.json", file: join(there, "orders.json"), body: join(there, "orders.body") });
+  } finally {
+    process.chdir(here);
+  }
+});
+
+test("without its folder a job file is missing, and a new one has the system's own error", (t) => {
+  const file = join(folder(t), "none", "orders.json");
+  assert.throws(() => placeOfJob(file), { name: "SealedJobFileError", reason: "job_file_missing", path: file });
+  assert.throws(() => placeOf(file), { code: "ENOENT" });
+  assert.throws(() => placeOfJob("orders\0/orders.json"), { name: "SealedJobFileError", reason: "job_file_invalid" });
 });
 
 test("files are for their owner only, and a new one never replaces another", (t) => {
   const directory = folder(t);
   const file = join(directory, "orders.sealed.json");
-  writeNewFile(file, Buffer.from("first"));
+  writeNew(file, "first");
   assert.equal(modeOf(file), 0o600);
-  assert.throws(() => writeNewFile(file, Buffer.from("second")), { reason: "job_file_exists", path: file });
+  assert.throws(() => writeNew(file, "second"), { reason: "job_file_exists", path: file });
   assert.equal(fs.readFileSync(file, "utf8"), "first");
   assert.deepEqual(fs.readdirSync(directory), ["orders.sealed.json"]);
 });
@@ -169,7 +198,7 @@ test("a dangling link at the name is something that is there", (t) => {
   const directory = folder(t);
   const file = join(directory, "orders.sealed.json");
   fs.symlinkSync(join(directory, "elsewhere"), file);
-  assert.throws(() => writeNewFile(file, Buffer.from("first")), { reason: "job_file_exists" });
+  assert.throws(() => writeNew(file, "first"), { reason: "job_file_exists" });
   assert.deepEqual(fs.readdirSync(directory), ["orders.sealed.json"]);
 });
 
@@ -177,9 +206,9 @@ test("without hard links the name is taken first, and nothing is replaced", (t) 
   const directory = folder(t);
   const file = join(directory, "orders.sealed.json");
   t.mock.method(fs, "linkSync", fails("ENOTSUP"));
-  writeNewFile(file, Buffer.from("first"));
+  writeNew(file, "first");
   assert.equal(modeOf(file), 0o600);
-  assert.throws(() => writeNewFile(file, Buffer.from("second")), { reason: "job_file_exists" });
+  assert.throws(() => writeNew(file, "second"), { reason: "job_file_exists" });
   assert.equal(fs.readFileSync(file, "utf8"), "first");
   assert.deepEqual(fs.readdirSync(directory), ["orders.sealed.json"]);
 });
@@ -188,7 +217,7 @@ test("a file that cannot be put in place leaves nothing", (t) => {
   const directory = folder(t);
   t.mock.method(fs, "linkSync", fails("ENOTSUP"));
   t.mock.method(fs, "renameSync", fails("EIO"));
-  assert.throws(() => writeNewFile(join(directory, "orders"), Buffer.from("first")), { code: "EIO" });
+  assert.throws(() => writeNew(join(directory, "orders"), "first"), { code: "EIO" });
   assert.deepEqual(fs.readdirSync(directory), []);
 });
 
@@ -213,28 +242,103 @@ test("a new file has only a private name until it is whole and synced", (t) => {
   assert.deepEqual(fs.readdirSync(directory), ["orders"]);
 });
 
-test("a job file is replaced whole, and only by its own job", (t) => {
+test("a job file is changed whole, and only while it holds its own job", (t) => {
   const directory = folder(t);
   const file = join(directory, "orders.sealed.json");
   const job = sealed();
-  writeNewFile(file, jobFileBytes(job));
-  assert.deepEqual(readJobFile(file, job.batchId), job);
+  writeNew(file, jobFileBytes(job));
+  assert.deepEqual(read(file, job.batchId), job);
   const accepted = { ...job, state: "accepted", body: null };
-  replaceJobFile(file, accepted);
-  assert.deepEqual(readJobFile(file), accepted);
+  assert.deepEqual(updateJobFile(placeOf(file), job.batchId, () => accepted), { before: job, after: accepted });
+  assert.deepEqual(read(file), accepted);
   assert.equal(modeOf(file), 0o600);
+  const { ino } = fs.statSync(file);
+  assert.deepEqual(updateJobFile(placeOf(file), job.batchId, () => null), { before: accepted, after: accepted });
+  assert.equal(fs.statSync(file).ino, ino); // nothing to change, so nothing was written
 
   const enc = Buffer.alloc(32, 9);
   const other = { ...job, enc, batchId: computeBatchId(job.header, enc) };
-  assert.throws(() => replaceJobFile(file, other), { reason: "job_file_changed", path: file });
-  assert.throws(() => readJobFile(file, other.batchId), { reason: "job_file_changed" });
-  assert.deepEqual(readJobFile(file), accepted);
-  assert.throws(() => replaceJobFile(file, { ...job, state: "refused" }), { reason: "job_file_invalid" });
+  assert.throws(() => updateJobFile(placeOf(file), other.batchId, () => other), { reason: "job_file_changed", path: file });
+  assert.throws(() => read(file, other.batchId), { reason: "job_file_changed" });
+  assert.deepEqual(read(file), accepted);
+  assert.throws(() => updateJobFile(placeOf(file), job.batchId, () => ({ ...job, state: "refused" })), { reason: "job_file_invalid" });
   assert.deepEqual(fs.readdirSync(directory), ["orders.sealed.json"]);
 
   const elsewhere = join(directory, "renamed.json");
   fs.writeFileSync(elsewhere, jobFileBytes(job));
-  assert.throws(() => readJobFile(elsewhere), { reason: "job_file_invalid", message: /companion name/, path: elsewhere });
+  assert.throws(() => read(elsewhere), { reason: "job_file_invalid", message: /companion name/, path: elsewhere });
+});
+
+test("what another program saves while the new file is written counts in the change", (t) => {
+  const directory = folder(t);
+  const file = join(directory, "orders.sealed.json");
+  const job = sealed();
+  const accept = (current) => current.state === "accepted" ? null : { ...current, state: "accepted", body: null };
+  // It saves that the job is accepted: then nothing is left to change.
+  writeNew(file, jobFileBytes(job));
+  const theirs = { ...job, state: "accepted", body: null, customIds: null };
+  meanwhile(t, () => { fs.writeFileSync(file, jobFileBytes(theirs)); });
+  assert.deepEqual(updateJobFile(placeOf(file), job.batchId, accept), { before: theirs, after: theirs });
+  assert.deepEqual([read(file), fs.readdirSync(directory)], [theirs, ["orders.sealed.json"]]);
+  // It saves something else: then the change is made to that.
+  fs.writeFileSync(file, jobFileBytes(job));
+  const without = { ...job, customIds: null };
+  meanwhile(t, () => { fs.writeFileSync(file, jobFileBytes(without)); });
+  assert.deepEqual(updateJobFile(placeOf(file), job.batchId, accept), { before: without, after: theirs });
+  assert.deepEqual([read(file), fs.readdirSync(directory)], [theirs, ["orders.sealed.json"]]);
+});
+
+test("a job file that another program changes again and again is left to it", (t) => {
+  const directory = folder(t);
+  const file = join(directory, "orders.sealed.json");
+  const job = sealed();
+  writeNew(file, jobFileBytes(job));
+  const versions = [job, { ...job, customIds: null }];
+  let saved = 0;
+  meanwhile(t, () => { fs.writeFileSync(file, jobFileBytes(versions[++saved % 2])); }, 100);
+  assert.throws(() => updateJobFile(placeOf(file), job.batchId, (current) => ({ ...current, state: "accepted", body: null })),
+    { reason: "job_file_changed", message: /keeps changing/, path: file });
+  assert.deepEqual([saved, read(file), fs.readdirSync(directory)], [10, versions[0], ["orders.sealed.json"]]);
+});
+
+test("an empty file is one that a create left before it sent anything, except to a job that was open", (t) => {
+  const file = join(folder(t), "orders.sealed.json");
+  fs.writeFileSync(file, "");
+  assert.throws(() => read(file), { name: "SealedJobFileError", reason: "job_file_empty", path: file,
+    message: /^orders\.sealed\.json is empty: .* no request of that create left\..*orders\.sealed\.json and orders\.sealed\.body can both be deleted$/ });
+  assert.throws(() => read(file, sealed().batchId), { reason: "job_file_invalid", message: /not JSON/ });
+});
+
+test("a folder is synced where the system can, and any other failure is handed on", (t) => {
+  const file = join(folder(t), "orders.sealed.json");
+  if (process.platform !== "win32") {
+    const synced = [];
+    const { fsyncSync } = fs;
+    const syncs = t.mock.method(fs, "fsyncSync", (descriptor) => {
+      synced.push(fs.fstatSync(descriptor).isDirectory());
+      fsyncSync(descriptor);
+    });
+    assert.equal(syncFolder(file), null);
+    assert.deepEqual(synced, [true]);
+    syncs.mock.restore();
+    for (const [code, given] of [["EBADF"], ["EINVAL"], ["EISDIR"], ["ENOSYS"], ["ENOTSUP"], ["EOPNOTSUPP"],
+      ["EIO", "not here"], ["ENOSPC", "not here"], ["EACCES", "not here"], [undefined, "not here"]]) {
+      for (const name of ["openSync", "fsyncSync"]) {
+        const failing = t.mock.method(fs, name, fails(code));
+        assert.equal(syncFolder(file)?.message, given, `${name} ${code}`);
+        failing.mock.restore();
+      }
+    }
+  }
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  const opened = t.mock.method(fs, "openSync");
+  Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+  try {
+    assert.equal(syncFolder(file), null);
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+  }
+  assert.equal(opened.mock.callCount(), 0); // Windows opens no folder
 });
 
 test("only a regular file that stays in place is read", (t) => {
@@ -242,7 +346,7 @@ test("only a regular file that stays in place is read", (t) => {
   const file = join(directory, "orders");
   const kind = (limit = 100) => readRegularFile(file, limit).kind;
   assert.equal(kind(), "missing");
-  assert.throws(() => readJobFile(file), { reason: "job_file_missing", path: file });
+  assert.throws(() => read(file), { reason: "job_file_missing", path: file });
   fs.writeFileSync(file, "12345");
   assert.deepEqual(String(readRegularFile(file, 5).data), "12345");
   assert.equal(kind(4), "too_large");
@@ -250,7 +354,7 @@ test("only a regular file that stays in place is read", (t) => {
   assert.equal(readRegularFile(join(directory, "folder"), 100).kind, "unfit");
   fs.symlinkSync(file, join(directory, "link"));
   assert.equal(readRegularFile(join(directory, "link"), 100).kind, "unfit");
-  assert.throws(() => readJobFile(join(directory, "link")), { reason: "job_file_invalid", message: /regular file/ });
+  assert.throws(() => read(join(directory, "link")), { reason: "job_file_invalid", message: /regular file/ });
 
   if (process.platform !== "win32") {
     execFileSync("mkfifo", [join(directory, "pipe")]);

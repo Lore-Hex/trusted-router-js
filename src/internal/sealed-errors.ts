@@ -128,9 +128,9 @@ export class SealedJobFileError extends SealedBatchError {
  *                could not be checked.
  *   "not_taken"  The gateway does not take sealed batches from this account.
  *   "gone"       A 410 answer; see `reason`.
- *   "stopped"    Any other answer after which the SDK does not send again. The
- *                message says whether the same bytes can go later, once
- *                something is put right.
+ *   "stopped"    Any other answer after which the SDK does not send again, or
+ *                something here that keeps it from sending. The message says
+ *                whether the same bytes can go later, once that is put right.
  */
 export type SealedCreateOutcome =
   | "uncertain"

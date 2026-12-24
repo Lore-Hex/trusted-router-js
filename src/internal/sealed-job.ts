@@ -1,6 +1,6 @@
-// The job file of a sealed batch: one JSON file, readable by its owner only,
-// that holds everything needed to fetch, check and open the batch's answers. It
-// is the same file in every client of sealed batches.
+// The job file of a sealed batch: one JSON file that holds everything needed to
+// fetch, check and open the batch's answers. It is the same file in every client
+// of sealed batches.
 //
 // The result key's private half is `private_seed`, 32 bytes in the clear. It is
 // as secret as the answers, and it never goes into an error or a log. A result
@@ -12,7 +12,8 @@
 // Both files are created with mode 0600 where the system keeps such modes
 // (Linux, macOS). Windows does not: a file there takes the access rules of its
 // folder. All file operations here are synchronous, so that nothing in this
-// process comes between reading a job file again and replacing it.
+// process comes between reading a job file again and replacing it. Nothing locks
+// the file against another process.
 import { Buffer, isUtf8 } from "node:buffer";
 import crypto from "node:crypto";
 import fs, { type BigIntStats } from "node:fs";
@@ -88,10 +89,38 @@ export function bodyFileName(jobFile: string): string {
   return path.basename(jobFile).replace(/\.json$/, "") + ".body";
 }
 
-export const bodyPath = (jobFile: string): string => path.join(path.dirname(jobFile), bodyFileName(jobFile));
+/**
+ * Where a job is. `given` is the job file's path as the caller spelled it, for
+ * errors and for `replaces`. Everything that works with the files takes the two
+ * other paths. Their folder is resolved once, by the system: Node's own joining
+ * of paths would drop a link that a ".." follows, and part the two files.
+ */
+export interface JobPlace {
+  readonly given: string;
+  readonly file: string;
+  readonly body: string;
+}
+
+export function placeOf(given: string): JobPlace {
+  const folder = fs.realpathSync.native(path.dirname(given));
+  const name = path.basename(given);
+  return { given, file: path.join(folder, name), body: path.join(folder, bodyFileName(name)) };
+}
+
+/** The place of a job file that should be there: without its folder there is no job file. */
+export function placeOfJob(given: string): JobPlace {
+  try {
+    return placeOf(given);
+  } catch (error) {
+    throw errorCode(error) === "ENOENT" ? missingFile(given) : unfitFile(given);
+  }
+}
 
 const refused = (message: string, reason = "job_file_invalid") => new SealedJobFileError(message, reason);
 const mismatch = (message: string) => refused(message, "job_file_mismatch");
+const missingFile = (file: string) => new SealedJobFileError(`no job file at ${path.basename(file)}`, "job_file_missing", file);
+const unfitFile = (file: string) =>
+  new SealedJobFileError("the job file must be a readable regular file that stays in place", "job_file_invalid", file);
 
 // --- writing ------------------------------------------------------------------
 
@@ -165,27 +194,45 @@ function temporaryName(file: string): string {
   return path.join(path.dirname(file), `.${path.basename(file)}.${crypto.randomBytes(8).toString("hex")}.tmp`);
 }
 
-function syncDirectory(file: string): void {
+// What a system answers that cannot open a folder, or cannot sync one. Windows can do neither.
+const noFolderSync: readonly unknown[] = ["EBADF", "EINVAL", "EISDIR", "ENOSYS", "ENOTSUP", "EOPNOTSUPP"];
+
+/**
+ * Sync the folder of `file`, so that the names in it outlast a crash. It gives
+ * null once that is done, or where the system has no such thing, and otherwise
+ * what went wrong, which is the caller's to weigh.
+ */
+export function syncFolder(file: string): unknown {
+  if (process.platform === "win32") return null;
   try {
-    const directory = fs.openSync(path.dirname(file), "r");
+    const folder = fs.openSync(path.dirname(file), "r");
     try {
-      fs.fsyncSync(directory);
+      fs.fsyncSync(folder);
     } finally {
-      fs.closeSync(directory);
+      fs.closeSync(folder);
     }
-  } catch {
-    // Not every system can sync a directory.
+    return null;
+  } catch (error) {
+    return noFolderSync.includes(errorCode(error)) ? null : error;
   }
 }
 
 const existsAlready = (file: string) =>
   new SealedJobFileError(`${path.basename(file)} exists already; it is not replaced`, "job_file_exists", file);
 
+/** For a file that a create left empty (see `giveName`): that create had sent nothing yet. */
+export function neverSent(empty: string, { given, file, body }: JobPlace): SealedJobFileError {
+  return new SealedJobFileError(`${path.basename(empty)} is empty: a create that ended before it had put its files in `
+    + "place left it so, and no request of that create left. Unless it is still at work, "
+    + `${path.basename(file)} and ${path.basename(body)} can both be deleted`, "job_file_empty", given);
+}
+
 // Give a written file its name, which fails if anything is there: a hard link,
 // or, where there can be none, the name taken first and the written file then
 // put in its place. A file that is there, or appears meanwhile, is never
-// replaced.
-function giveName(temporary: string, file: string): void {
+// replaced. A process that ends between the last two steps leaves an empty file
+// at the name.
+function giveName(temporary: string, file: string, shown: string): void {
   try {
     fs.linkSync(temporary, file);
     return;
@@ -195,7 +242,7 @@ function giveName(temporary: string, file: string): void {
   try {
     fs.closeSync(fs.openSync(file, "wx", 0o600));
   } catch (error) {
-    throw errorCode(error) === "EEXIST" ? existsAlready(file) : error;
+    throw errorCode(error) === "EEXIST" ? existsAlready(shown) : error;
   }
   try {
     fs.renameSync(temporary, file);
@@ -205,14 +252,16 @@ function giveName(temporary: string, file: string): void {
   }
 }
 
-/** A file that must not exist yet, open under a temporary name. */
+/** A file that must not exist yet, open under a temporary name. An error calls it `shown`. */
 export class NewFile {
   readonly #file: string;
+  readonly #shown: string;
   readonly #temporary: string;
   #descriptor: number | null;
 
-  constructor(file: string) {
+  constructor(file: string, shown = file) {
     this.#file = file;
+    this.#shown = shown;
     this.#temporary = temporaryName(file);
     this.#descriptor = fs.openSync(this.#temporary, "wx", 0o600);
   }
@@ -225,19 +274,22 @@ export class NewFile {
     return fs.fstatSync(this.#descriptor, { bigint: true });
   }
 
-  /** Give the file its name. It fails if anything is there. */
+  /** Give the file its name. It fails if anything is there. The folder is not synced yet. */
   publish(): void {
     this.#close();
-    giveName(this.#temporary, this.#file);
+    giveName(this.#temporary, this.#file, this.#shown);
     this.discard();
-    syncDirectory(this.#file);
   }
 
-  /** Put the file in the place of the one that has its name. */
+  /**
+   * Put the file in the place of the one that has its name. After a crash the
+   * earlier one may be back, which says less and nothing that is wrong. So a
+   * folder that cannot be synced ends nothing here.
+   */
   replace(): void {
     this.#close();
     fs.renameSync(this.#temporary, this.#file);
-    syncDirectory(this.#file);
+    syncFolder(this.#file);
   }
 
   /** Leave nothing under the temporary name. */
@@ -254,8 +306,9 @@ export class NewFile {
   }
 }
 
-export function writeNewFile(file: string, data: Uint8Array): void {
-  const created = new NewFile(file);
+/** Write a job file that must not exist yet. Its folder is not synced yet. */
+export function writeNewJobFile({ given, file }: JobPlace, data: Uint8Array): void {
+  const created = new NewFile(file, given);
   try {
     created.write(data);
     created.publish();
@@ -264,17 +317,36 @@ export function writeNewFile(file: string, data: Uint8Array): void {
   }
 }
 
-/** Replace a job file, which must still hold the same batch. */
-export function replaceJobFile(file: string, job: JobFile): void {
-  const data = jobFileBytes(job);
-  const written = new NewFile(file);
+/**
+ * Change a job file, which must still hold the same batch. `change` gives what
+ * the file is to say after what it says now, or null to leave it as it is. The
+ * result is the file before and after.
+ *
+ * Writing a file takes time, and another program may save something meanwhile. So
+ * the file is read again, whole, once the new one is written, and `change` is
+ * asked again. The new file takes the name only if it is still what `change`
+ * gives, and nothing in this process comes between that reading and the new name.
+ */
+export function updateJobFile(place: JobPlace, batchId: string,
+                              change: (current: JobFile) => JobFile | null): { before: JobFile; after: JobFile } {
+  let written: { data: Buffer; file: NewFile } | null = null;
   try {
-    written.write(data);
-    readJobFile(file, job.batchId);
-    written.replace();
+    for (let left = 10; left > 0; left--) {
+      const before = readJobFile(place, batchId);
+      const after = change(before);
+      if (after === null) return { before, after: before };
+      if (written?.data.equals(encodeJobFile(after))) {
+        written.file.replace();
+        return { before, after };
+      }
+      written?.file.discard();
+      written = { data: jobFileBytes(after), file: new NewFile(place.file) };
+      written.file.write(written.data);
+    }
   } finally {
-    written.discard();
+    written?.file.discard();
   }
+  throw new SealedJobFileError("the job file keeps changing while it is written", "job_file_changed", place.given);
 }
 
 export const isOneFile = (first: BigIntStats, second: BigIntStats): boolean =>
@@ -350,7 +422,7 @@ export function removeCheckedFile(file: string, checked: BigIntStats): void {
     }
   }
   removeQuietly(temporary);
-  syncDirectory(file);
+  syncFolder(file);
 }
 
 // --- reading ------------------------------------------------------------------------
@@ -588,26 +660,32 @@ function replacesOf(value: unknown, current: string): Replaces {
   };
 }
 
-/** The job file at `file`, which with `expected` must still hold that batch. */
-export function readJobFile(file: string, expected: string | null = null): JobFile {
-  const name = path.basename(file);
+/** The job file at its place, which with `expected` must still hold that batch. */
+export function readJobFile(place: JobPlace, expected: string | null = null): JobFile {
+  const { given, file } = place;
   const read = readRegularFile(file, maxJobFile);
-  if (read.kind !== "read") {
-    if (read.kind === "missing") throw new SealedJobFileError(`no job file at ${name}`, "job_file_missing", file);
-    throw new SealedJobFileError(read.kind === "too_large" ? "the job file is too large"
-      : "the job file must be a readable regular file that stays in place", "job_file_invalid", file);
+  switch (read.kind) {
+    case "missing":
+      throw missingFile(given);
+    case "unfit":
+      throw unfitFile(given);
+    case "too_large":
+      throw new SealedJobFileError("the job file is too large", "job_file_invalid", given);
+    case "read":
   }
+  // A job that was open already had its file, so for that one an empty file says nothing of what was sent.
+  if (read.data.length === 0 && expected === null) throw neverSent(file, place);
   try {
     const job = decodeJobFile(read.data);
     if (expected !== null && job.batchId !== expected) {
-      throw refused(`${name} now holds another batch`, "job_file_changed");
+      throw refused(`${path.basename(file)} now holds another batch`, "job_file_changed");
     }
     if (job.body !== null && job.body !== bodyFileName(file)) {
       throw refused("the stored body must have this job file's companion name");
     }
     return job;
   } catch (error) {
-    if (error instanceof SealedJobFileError) throw new SealedJobFileError(error.message, error.reason, file);
+    if (error instanceof SealedJobFileError) throw new SealedJobFileError(error.message, error.reason, given);
     throw error;
   }
 }

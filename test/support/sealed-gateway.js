@@ -4,7 +4,7 @@
 // epoch's key. A test gives it the answers to come, one at a time, to play an
 // instance without the epoch, one that signs with another key, a lost answer,
 // and so on.
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TrustedRouter } from "../../dist/index.js";
@@ -217,7 +217,8 @@ export const wire = { endpoint: "/v1/chat/completions", model: "unit/model" };
  */
 export function world(t, options = {}) {
   const gateway = new Gateway();
-  const dir = mkdtempSync(join(tmpdir(), "sealed-"));
+  // Without links on the way, so that the paths in errors are the ones below.
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), "sealed-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const time = { now: 0, unix: NOW, pauses: [], late: 0 };
   Object.assign(machine, {

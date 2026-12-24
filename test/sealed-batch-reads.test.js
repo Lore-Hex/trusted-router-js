@@ -1,11 +1,14 @@
 // What a client reads of a sealed batch: its state, its signed summary, its
 // answers, and the batch that it replaces, against a stand-in gateway.
 import assert from "node:assert/strict";
-import fs, { copyFileSync, existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs, {
+  copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+} from "node:fs";
 import { basename, join, relative } from "node:path";
 import test from "node:test";
 import { decapsulateX25519, generateX25519, x25519Public } from "../dist/internal/sealed-hpke.js";
 import { signingPair } from "./support/sealed-evidence.js";
+import { meanwhile } from "./support/sealed-files.js";
 import { lost, orders, refusal, refuse, reply, world } from "./support/sealed-gateway.js";
 import { SUITE_X25519 } from "../dist/internal/sealed-formats.js";
 
@@ -91,6 +94,26 @@ test("a receipt that is verified later is added to a job accepted without one, a
   const { ino } = statSync(job.jobFile);
   await job.refresh();
   assert.equal(statSync(job.jobFile).ino, ino); // the same file, not one like it
+});
+
+test("a receipt that another program saves while an acceptance without one is written stays", async (t) => {
+  const { job, stored, batch, gateway, file, body } = await given(t, { known: false, ended: true });
+  const { body: _, ...rest } = stored();
+  const accepted = JSON.stringify({ ...rest, state: "accepted", receipt: gateway.seal(batch).receipt });
+  meanwhile(t, () => {
+    writeFileSync(file(), accepted);
+    rmSync(body());
+  });
+  assert.equal((await job.refresh()).state, "accepted");
+  assert.equal(readFileSync(file(), "utf8"), accepted);
+});
+
+test("a receipt is added to an acceptance without one that another program saves meanwhile", async (t) => {
+  const { job, stored, batch, gateway, file } = await given(t, { known: false });
+  const { body: _, ...rest } = stored();
+  meanwhile(t, () => { writeFileSync(file(), JSON.stringify({ ...rest, state: "accepted" })); });
+  assert.equal((await job.refresh()).state, "accepted");
+  assert.deepEqual([stored().state, stored().receipt], ["accepted", gateway.seal(batch).receipt]);
 });
 
 test("a receipt that does not verify leaves the job as it was", async (t) => {
@@ -427,6 +450,15 @@ test("the replaced batch's job file is looked for from here, and beside the job 
     writeFileSync(file(second), JSON.stringify(another));
     assert.equal((await (await client.batches.open(file(second))).refresh()).replaced.jobFileFound, false, name);
   }
+  // A name beside the job file goes through a link and `..` as the system goes.
+  mkdirSync(file("elsewhere/child"), { recursive: true });
+  symlinkSync("elsewhere/child", file("current"));
+  renameSync(file(), file("elsewhere/orders.sealed.json"));
+  writeFileSync(file(second), JSON.stringify({
+    ...beside, replaces: { ...beside.replaces, job_file: "current/../orders.sealed.json" },
+  }));
+  assert.equal((await (await client.batches.open(file(second))).refresh()).replaced.jobFileFound, true);
+  renameSync(file("elsewhere/orders.sealed.json"), file());
   const { batch_id: id } = beside.replaces;
   writeFileSync(file(), readFileSync(file(), "utf8").replace(id, id.replace(/.$/, (digit) => digit === "0" ? "1" : "0")));
   assert.equal((await opened.refresh()).replaced.jobFileFound, false);

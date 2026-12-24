@@ -13,7 +13,8 @@
  * key's private seed in the clear: whoever has the file can read the answers, and
  * without it nobody can. On Linux and macOS both files are readable by their
  * owner only. Windows does not keep that mode, so keep them there in a folder
- * that only you can read.
+ * that only you can read. Let one program at a time work on a job file: nothing
+ * locks it.
  *
  * Sealed batches are a preview, and they need Node: a job file needs a file
  * system. Importing the package in a browser goes on working. What needs Node is
@@ -128,6 +129,7 @@ export interface SealedBatchCallOptions {
 }
 
 export interface StoredSealedBatch extends SealedBatchCallOptions {
+  /** Its path. The folder is looked up once, when the call begins, with every link on the way. */
   jobFile: string | URL;
   resultKey?: ExternalResultKey;
 }
@@ -430,12 +432,13 @@ export class Batches {
     const { endpoint, model, requests, pool, keepCustomIds, replaces, resultKey } = options;
     const call = callOf(this.#client, options, createTimeout, resultKey);
     const engine = await sealedEngine();
-    const file = engine.pathOf(options.jobFile);
+    let place;
     let created;
     if (endpoint != null && model != null && requests != null) {
-      created = await engine.create(call, file, {
+      place = engine.newPlace(options.jobFile);
+      created = await engine.create(call, place, {
         endpoint, model, requests, pool: pool ? { ...pool } : null, keepCustomIds: keepCustomIds ?? true,
-        replaces: replaces == null ? null : engine.pathOf(replaces),
+        replaces: replaces == null ? null : engine.oldPlace(replaces),
       });
     } else if (endpoint != null || model != null || requests != null) {
       throw new TypeError("a new sealed batch needs endpoint, model and requests; to send a stored body again, pass "
@@ -446,16 +449,17 @@ export class Batches {
         throw new TypeError(`${extra.map(([name]) => name).join(", ")} only go with a new batch; to send a stored body `
           + "again, pass jobFile alone");
       }
-      created = await engine.resend(call, file);
+      place = engine.oldPlace(options.jobFile);
+      created = await engine.resend(call, place);
     }
-    return new SealedBatchJob(this.#client, file, engine.openJob(file, created.batchId), resultKey);
+    return new SealedBatchJob(this.#client, place.given, engine.openJob(place, created.batchId), resultKey);
   }
 
   /** Open a job file, which is checked to hold together. No network. */
   async open(jobFile: string | URL, { resultKey }: Pick<StoredSealedBatch, "resultKey"> = {}): Promise<SealedBatchJob> {
     const engine = await sealedEngine();
-    const file = engine.pathOf(jobFile);
-    return new SealedBatchJob(this.#client, file, engine.openJob(file), resultKey);
+    const place = engine.oldPlace(jobFile);
+    return new SealedBatchJob(this.#client, place.given, engine.openJob(place), resultKey);
   }
 
   /** Make an unsealed batch: no job file and no seal. Gives the batch object. */

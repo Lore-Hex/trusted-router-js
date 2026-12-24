@@ -26,8 +26,9 @@ import {
 } from "./sealed-formats.js";
 import { beginX25519 } from "./sealed-hpke.js";
 import {
-  bodyFileName, bodyPath, errorCode as systemCode, isOneFile, jobFileBytes, NewFile, readJobFile, readRegularFile,
-  removeCheckedFile, replaceJobFile, writeNewFile, type JobFile, type Replaces, type ResultKeyRecord,
+  bodyFileName, errorCode as systemCode, isOneFile, jobFileBytes, neverSent, NewFile, placeOf, placeOfJob, readJobFile,
+  readRegularFile, removeCheckedFile, syncFolder, updateJobFile, writeNewJobFile, type JobFile, type JobPlace, type Replaces,
+  type ResultKeyRecord,
 } from "./sealed-job.js";
 import { parseJson } from "./sealed-json.js";
 import { checkPublicHalf, openWithExternal, openWithSeed, publicFromSeed, requireSuite, type Open } from "./sealed-recipient.js";
@@ -127,12 +128,16 @@ async function ask(call: SealedCall, request: SealedRequest): Promise<Reply> {
 
 // --- the job as the client holds it ------------------------------------------------------
 
-/** A job file's path as it is given: `replaces` records it so. */
-export function pathOf(file: string | URL): string {
+function pathOf(file: string | URL): string {
   if (file instanceof URL) return fileURLToPath(file);
   if (typeof file !== "string" || !file) throw new TypeError("a job file is named by a path or a file URL");
   return file;
 }
+
+/** Where a new job goes. A folder that is not there is the file system's own error. */
+export const newPlace = (file: string | URL): JobPlace => placeOf(pathOf(file));
+/** Where a job is that should be there. */
+export const oldPlace = (file: string | URL): JobPlace => placeOfJob(pathOf(file));
 
 const viewOf = ({ header, enc, epoch }: JobFile): BatchView =>
   batchView({ header, enc, epoch: epoch.id, signingPublic: epoch.resultSigningKey });
@@ -203,21 +208,19 @@ function infoOf(file: string): BigIntStats | null {
 }
 
 /**
- * The job is accepted: the job file says so, and the stored body goes. The file
- * is read again first, since another process may have written it meanwhile. A
- * receipt that it holds already stays.
+ * The job is accepted: the job file says so, and the stored body goes. What
+ * another program saved meanwhile counts too: a receipt that the file holds
+ * already stays.
  */
-function accept(file: string, job: JobFile, receipt: string | null): JobFile {
-  const current = readJobFile(file, job.batchId);
-  if (current.state === "accepted" && (receipt === null || current.receipt !== null)) return current;
-  const body = bodyPath(file);
-  const original = current.body === null ? null : infoOf(body);
-  const updated: JobFile = {
-    ...current, state: "accepted", body: null, refusal: null, receipt: receipt ?? current.receipt,
-  };
-  replaceJobFile(file, updated);
-  if (original !== null && readJobFile(file, job.batchId).state === "accepted") removeBody(body, job, original);
-  return updated;
+function accept(place: JobPlace, job: JobFile, receipt: string | null): JobFile {
+  const original = infoOf(place.body);
+  const { before, after } = updateJobFile(place, job.batchId, (current) =>
+    current.state === "accepted" && (receipt === null || current.receipt !== null) ? null
+      : { ...current, state: "accepted", body: null, refusal: null, receipt: receipt ?? current.receipt });
+  if (before.body !== null && original !== null && readJobFile(place, job.batchId).state === "accepted") {
+    removeBody(place.body, job, original);
+  }
+  return after;
 }
 
 // --- the requests, in the form that is sealed --------------------------------------------
@@ -326,7 +329,7 @@ export interface NewBatch {
   requests: Iterable<unknown>;
   pool: Record<string, unknown> | null;
   keepCustomIds: boolean;
-  replaces: string | null;
+  replaces: JobPlace | null;
 }
 
 /**
@@ -338,18 +341,18 @@ export interface NewBatch {
  * their form and their size, and the body's file under a temporary name. From
  * the final decision to the first send nothing waits.
  */
-export async function create(call: SealedCall, file: string, batch: NewBatch): Promise<JobFile> {
+export async function create(call: SealedCall, place: JobPlace, batch: NewBatch): Promise<JobFile> {
   const owner = ownerOf(call);
   const { replaces } = batch;
   const endpoint = checkText(batch.endpoint, "endpoint", MAX_ENDPOINT_BYTES);
   const model = checkText(batch.model, "model", MAX_MODEL_BYTES);
   const pool: Pool | null = batch.pool === null ? null : poolAsSent(batch.pool);
-  const bodyFile = bodyPath(file);
-  for (const taken of [file, bodyFile]) {
-    if (fs.existsSync(taken)) {
-      throw new SealedJobFileError(`${path.basename(taken)} exists already; a new batch needs new files (to send a `
-        + "stored body again, pass the job file alone)", "job_file_exists", taken);
-    }
+  for (const taken of [place.file, place.body]) {
+    if (!fs.existsSync(taken)) continue;
+    const info = infoOf(taken);
+    if (info?.isFile() && info.size === 0n) throw neverSent(taken, place);
+    throw new SealedJobFileError(`${path.basename(taken)} exists already; a new batch needs new files (to send a `
+      + "stored body again, pass the job file alone)", "job_file_exists", taken === place.file ? place.given : taken);
   }
   const replaced = replaces === null ? null : replacesRecord(replaces);
   await machine.checker.ready();
@@ -372,7 +375,7 @@ export async function create(call: SealedCall, file: string, batch: NewBatch): P
   let encoded: Buffer;
   let body: Buffer;
   let original: BigIntStats;
-  const written = new NewFile(bodyFile);
+  const written = new NewFile(place.body);
   try {
     const { key, frame, header, sender } = await decidedKey(call, frameFor);
     const sealed = frame.encode(sender.enc, sealing(sender, plaintexts));
@@ -383,7 +386,7 @@ export async function create(call: SealedCall, file: string, batch: NewBatch): P
         id: key.epoch.epochId, resultSigningKey: key.epoch.resultSigningKey,
         sealNotAfter: key.epoch.sealNotAfter, openNotAfter: key.epoch.openNotAfter,
       },
-      keyEvidence: key.evidence, state: "sealed", body: bodyFileName(file), receipt: null, refusal: null,
+      keyEvidence: key.evidence, state: "sealed", body: bodyFileName(place.file), receipt: null, refusal: null,
       replaces: replaced, customIds: batch.keepCustomIds ? customIds : null,
     };
     encoded = jobFileBytes(job);
@@ -393,23 +396,40 @@ export async function create(call: SealedCall, file: string, batch: NewBatch): P
   } finally {
     written.discard();
   }
+  // The body's name is synced before the job file gets its own. When that fails,
+  // the job file is written all the same: the two together are a job, and a body
+  // alone is of no use.
+  const unsynced = syncFolder(place.body);
   try {
-    writeNewFile(file, encoded);
+    writeNewJobFile(place, encoded);
   } catch (error) {
     // The body goes only when its job file did not get its name. With it the
     // two are a job, which a later create({ jobFile }) sends.
-    if (!holds(file, encoded)) removeBody(bodyFile, job, original);
+    if (!holds(place.file, encoded)) removeBody(place.body, job, original);
     throw error;
   }
-  const stored = ownedBody(bodyFile, job, sha256(body));
-  if (stored === null) throw new SealedJobFileError("the body just sealed is gone", "body_missing", bodyFile);
+  requireSynced(unsynced ?? syncFolder(place.file), place, "Nothing was sent");
+  const stored = ownedBody(place.body, job, sha256(body));
+  if (stored === null) throw new SealedJobFileError("the body just sealed is gone", "body_missing", place.body);
   if (!isOneFile(original, stored.info)) {
-    throw new SealedJobFileError("the body just sealed was replaced", "body_changed", bodyFile);
+    throw new SealedJobFileError("the body just sealed was replaced", "body_changed", place.body);
   }
-  if (!holds(file, encoded)) {
-    throw new SealedJobFileError("the job file changed before the first send", "job_file_changed", file);
+  if (!holds(place.file, encoded)) {
+    throw new SealedJobFileError("the job file changed before the first send", "job_file_changed", place.given);
   }
-  return send(call, file, job, stored.body, true);
+  return send(call, place, job, stored.body, true);
+}
+
+/**
+ * Nothing is sent while a crash could still take the job's files away: the job
+ * file alone opens what comes back. `failure` is what syncing their folder gave.
+ */
+function requireSynced(failure: unknown, { given }: JobPlace, sent: string): void {
+  if (failure === null) return;
+  const code = systemCode(failure);
+  throw new SealedCreateError(`the folder of the job file could not be synced (${typeof code === "string" ? code : "no code"}), `
+    + `so its files might not outlast a crash. ${sent}. The job file and the stored body are kept: once the folder can be `
+    + "synced, create({ jobFile }) sends the same bytes", "folder_not_synced", "stopped", given);
 }
 
 // One sender context for the whole batch: request i is its i-th message.
@@ -423,15 +443,16 @@ function holds(file: string, data: Buffer): boolean {
   return read.kind === "read" && read.data.equals(data);
 }
 
-function replacesRecord(file: string): Replaces {
-  const old = readJobFile(file);
+/** What a new job keeps of the one that it replaces, whose path it records as the caller spelled it. */
+function replacesRecord(place: JobPlace): Replaces {
+  const old = readJobFile(place);
   if (old.state === "accepted") {
     throw new SealedJobFileError("the job to replace was accepted already, so that batch exists: `replaces` names only "
       + "a job whose acceptance is not known. To run its requests again all the same, create a new job without "
-      + "`replaces` (both batches may then be charged)", "already_accepted", file);
+      + "`replaces` (both batches may then be charged)", "already_accepted", place.given);
   }
   const { batchId, header, enc, epoch } = old;
-  return { batchId, header, enc, epochId: epoch.id, resultSigningKey: epoch.resultSigningKey, jobFile: file };
+  return { batchId, header, enc, epochId: epoch.id, resultSigningKey: epoch.resultSigningKey, jobFile: place.given };
 }
 
 /**
@@ -440,12 +461,12 @@ function replacesRecord(file: string): Replaces {
  * are read, and can have sent that job meanwhile. This makes the window smaller.
  * Another process can still send that job between this reading and the send.
  */
-function stillReplaceable(file: string, before: Replaces): void {
-  const now = replacesRecord(file);
+function stillReplaceable(place: JobPlace, before: Replaces): void {
+  const now = replacesRecord(place);
   if (now.batchId !== before.batchId || now.epochId !== before.epochId
       || !now.resultSigningKey.equals(before.resultSigningKey)) {
     throw new SealedJobFileError("the job to replace changed while this one was prepared; the new job was never "
-      + "published or sent", "job_file_changed", file);
+      + "published or sent", "job_file_changed", place.given);
   }
 }
 
@@ -453,19 +474,23 @@ function stillReplaceable(file: string, before: Replaces): void {
  * A create whose outcome is not known, sent again from the stored body, byte for
  * byte. Without that body the batch is read by its id instead.
  */
-export async function resend(call: SealedCall, file: string): Promise<JobFile> {
-  const job = readJobFile(file);
+export async function resend(call: SealedCall, place: JobPlace): Promise<JobFile> {
+  const job = readJobFile(place);
   if (job.state === "accepted") return job;
   if (ownerOf(call) !== viewOf(job).parsed.owner) {
     throw new SealedCreateError("this job was sealed for another API key; the gateway takes it from that key only",
-      "owner_mismatch", "stopped", file);
+      "owner_mismatch", "stopped", place.given);
   }
-  const stored = job.body === null ? null : ownedBody(bodyPath(file), job);
-  if (stored !== null) return send(call, file, job, stored.body, false);
-  const found = await createEvidence(call, file, viewOf(job), true);
-  if (found) return accept(file, job, found.receipt);
+  const stored = job.body === null ? null : ownedBody(place.body, job);
+  if (stored !== null) {
+    // The create that wrote the files may have ended before it synced their names.
+    requireSynced(syncFolder(place.file), place, "This call sent nothing");
+    return send(call, place, job, stored.body, false);
+  }
+  const found = await createEvidence(call, place, viewOf(job), true);
+  if (found) return accept(place, job, found.receipt);
   throw new SealedCreateUncertainError("the stored body is gone, so the create cannot be sent again; a read of the "
-    + "batch by its id found nothing that the epoch signed. The batch may exist all the same", "body_missing", file);
+    + "batch by its id found nothing that the epoch signed. The batch may exist all the same", "body_missing", place.given);
 }
 
 // --- what an answer to a create says ---------------------------------------------------------
@@ -549,7 +574,7 @@ const mayExist = "The batch may exist and may be running. The job file is kept a
  * The client's API key is still the one that the call began with, which the
  * batch's owner was hashed from. When it is not, nothing more is sent.
  */
-function sameKey({ apiKey, apiKeyNow }: SealedCall, file: string, at: "first" | "later" | "body_missing"): void {
+function sameKey({ apiKey, apiKeyNow }: SealedCall, { given: file }: JobPlace, at: "first" | "later" | "body_missing"): void {
   if (apiKeyNow() === apiKey) return;
   const reason = "api_key_changed";
   switch (at) {
@@ -568,7 +593,8 @@ function sameKey({ apiKey, apiKeyNow }: SealedCall, file: string, at: "first" | 
 }
 
 /** Send the stored body until its outcome is known or the time is over. The first attempt is always made. */
-async function send(call: SealedCall, file: string, job: JobFile, body: Buffer, isNew: boolean): Promise<JobFile> {
+async function send(call: SealedCall, place: JobPlace, job: JobFile, body: Buffer, isNew: boolean): Promise<JobFile> {
+  const { given: file } = place;
   const deadline = machine.elapsed() + call.timeout;
   const view = viewOf(job);
   const request: SealedRequest = {
@@ -577,19 +603,20 @@ async function send(call: SealedCall, file: string, job: JobFile, body: Buffer, 
   };
   let pause = second;
   for (let first = isNew; ; first = false) {
-    sameKey(call, file, first ? "first" : "later");
+    sameKey(call, place, first ? "first" : "later");
     const reply = await ask(call, request);
     const outcome = classify(reply, view);
     const status = answered(reply) ? reply.status : null;
     switch (outcome.kind) {
       case "accepted":
-        return accept(file, job, outcome.receipt);
+        return accept(place, job, outcome.receipt);
       case "refused": {
-        const found = await createEvidence(call, file, view, false);
-        if (found) return accept(file, job, found.receipt);
-        const current = readJobFile(file, job.batchId);
-        if (current.state === "accepted") return current; // another process holds what the epoch signed
-        replaceJobFile(file, { ...current, state: "refused", refusal: outcome.refusal, receipt: null });
+        const found = await createEvidence(call, place, view, false);
+        if (found) return accept(place, job, found.receipt);
+        const { refusal } = outcome;
+        const { after } = updateJobFile(place, job.batchId, (current) =>
+          current.state === "accepted" ? null : { ...current, state: "refused", refusal, receipt: null });
+        if (after.state === "accepted") return after; // another program holds what the epoch signed
         throw new SealedCreateRefusedError("an instance that holds the sealing key refused the batch, under its "
           + `signature (${outcome.reason}), and a read of the batch by its id found nothing that the epoch signed. `
           + "The library stops and does not seal again. The batch may exist all the same if an earlier attempt got "
@@ -598,7 +625,7 @@ async function send(call: SealedCall, file: string, job: JobFile, body: Buffer, 
       case "rejected":
         throw await rejected(reply, view, job, file, call.resultKey);
       case "not_taken": {
-        const current = readJobFile(file, job.batchId);
+        const current = readJobFile(place, job.batchId);
         if (current.state === "accepted") return current; // another sending of this body was accepted
         throw notTaken(file, first);
       }
@@ -713,8 +740,8 @@ function evidenceIn(reply: Reply, view: BatchView): Evidence | null {
 }
 
 /** A read inside a create goes with the key that the create began with. */
-async function createEvidence(call: SealedCall, file: string, view: BatchView, bodyMissing: boolean): Promise<Evidence | null> {
-  sameKey(call, file, bodyMissing ? "body_missing" : "later");
+async function createEvidence(call: SealedCall, place: JobPlace, view: BatchView, bodyMissing: boolean): Promise<Evidence | null> {
+  sameKey(call, place, bodyMissing ? "body_missing" : "later");
   return evidenceIn(await read(call, view, call.apiKey), view);
 }
 
@@ -770,25 +797,25 @@ interface History {
 }
 
 /** Open a job file. With `expected` it must still hold that batch. No network. */
-export function openJob(file: string, expected: string | null = null): OpenedBatch {
-  const job = readJobFile(file, expected);
+export function openJob(place: JobPlace, expected: string | null = null): OpenedBatch {
+  const job = readJobFile(place, expected);
   const id = job.batchId;
   const { suite, resultSuite } = viewOf(job).parsed;
   const history: History = { original: job.replaces, verified: null };
   return {
     id, suite, resultSuite,
-    state: () => readJobFile(file, id).state,
+    state: () => readJobFile(place, id).state,
     refresh: async (call) => {
       const deadline = machine.elapsed() + call.timeout;
-      return refreshed(call, file, readJobFile(file, id), deadline, history);
+      return refreshed(call, place, readJobFile(place, id), deadline, history);
     },
-    wait: (call) => wait(call, file, id, history),
-    results: (call) => results(call, file, id),
-    verify: (saved) => verifySaved(file, id, saved),
+    wait: (call) => wait(call, place, id, history),
+    results: (call) => results(call, place, id),
+    verify: (saved) => verifySaved(place, id, saved),
   };
 }
 
-async function refreshed(call: SealedCall, file: string, held: JobFile, deadline: number, history: History): Promise<SealedBatchStatus> {
+async function refreshed(call: SealedCall, place: JobPlace, held: JobFile, deadline: number, history: History): Promise<SealedBatchStatus> {
   let job = held;
   const view = viewOf(job);
   const replaces = history.original;
@@ -800,17 +827,17 @@ async function refreshed(call: SealedCall, file: string, held: JobFile, deadline
       try {
         ({ summary } = checkSummary(summaryFromRead(document), view));
       } catch (error) {
-        job = acceptEvidence(file, job, document, view);
+        job = acceptEvidence(place, job, document, view);
         throw error;
       }
-      job = accept(file, job, null);
+      job = accept(place, job, null);
     } else {
       const receipt = unlessRefused(() => verifyBatchObject(view, document));
       receiptVerified = receipt !== null;
-      if (receipt !== null) job = accept(file, job, receipt);
-      else job = acceptEvidence(file, job, document, view);
+      if (receipt !== null) job = accept(place, job, receipt);
+      else job = acceptEvidence(place, job, document, view);
     }
-    const replaced = replaces === null ? null : await replacedReport(call, file, replaces, history);
+    const replaced = replaces === null ? null : await replacedReport(call, place, replaces, history);
     const status = summary?.status ?? memberOf(document, "status");
     return {
       id: job.batchId, state: job.state, status: typeof status === "string" ? status : null, ended: summary !== null,
@@ -821,14 +848,14 @@ async function refreshed(call: SealedCall, file: string, held: JobFile, deadline
     if (replaces === null || !(error instanceof SealedBatchReadError || error instanceof SealedFormatError)) throw error;
     // The job has no usable answer of its own. What is known of the batch that
     // it replaces is reported all the same.
-    throw withReplaced(error, await replacedReport(call, file, replaces, history), job.state);
+    throw withReplaced(error, await replacedReport(call, place, replaces, history), job.state);
   }
 }
 
 /** The job is accepted when anything in the read is signed for it. */
-function acceptEvidence(file: string, job: JobFile, document: unknown, view: BatchView): JobFile {
+function acceptEvidence(place: JobPlace, job: JobFile, document: unknown, view: BatchView): JobFile {
   const found = signedEvidence(document, view);
-  return found ? accept(file, job, found.receipt) : job;
+  return found ? accept(place, job, found.receipt) : job;
 }
 
 function withReplaced<E extends SealedBatchReadError | SealedFormatError>(error: E, report: ReplacedBatch, state: SealedBatchState): E {
@@ -847,14 +874,15 @@ function withReplaced<E extends SealedBatchReadError | SealedFormatError>(error:
  * The batch that this job replaces, read by its id with its own header and `enc`
  * and checked with its own epoch's key. Its files stay as they are.
  */
-async function replacedReport(call: SealedCall, file: string, replaces: Replaces, history: History): Promise<ReplacedBatch> {
+async function replacedReport(call: SealedCall, place: JobPlace, replaces: Replaces, history: History): Promise<ReplacedBatch> {
   const { batchId, header, enc, epochId, resultSigningKey, jobFile } = replaces;
   const view = batchView({ header, enc, epoch: epochId, signingPublic: resultSigningKey });
   const found = evidenceIn(await read(call, view), view);
-  const places = path.isAbsolute(jobFile) ? [jobFile] : [path.join(path.dirname(file), jobFile), jobFile];
-  const jobFileFound = places.some((place) => {
+  // Beside this job, or from the process's own folder. The system resolves both.
+  const spelled = path.isAbsolute(jobFile) ? [jobFile] : [path.dirname(place.file) + path.sep + jobFile, jobFile];
+  const jobFileFound = spelled.some((file) => {
     try {
-      const old = readJobFile(place, batchId);
+      const old = readJobFile(placeOf(file), batchId);
       return old.epoch.id === epochId && old.epoch.resultSigningKey.equals(resultSigningKey);
     } catch {
       return false;
@@ -867,19 +895,19 @@ async function replacedReport(call: SealedCall, file: string, replaces: Replaces
 }
 
 /** `refresh` until the job has ended, by one deadline for the whole call. The first read is always made. */
-async function wait(call: SealedCall, file: string, id: string, history: History): Promise<SealedBatchStatus> {
+async function wait(call: SealedCall, place: JobPlace, id: string, history: History): Promise<SealedBatchStatus> {
   const deadline = machine.elapsed() + call.timeout;
   let pause = 2 * second;
-  let job = readJobFile(file, id);
+  let job = readJobFile(place, id);
   for (;;) {
-    const status = await refreshed(call, file, job, deadline, history);
+    const status = await refreshed(call, place, job, deadline, history);
     if (status.ended) return status;
     const delay = pauseFor(status.retryAfter, pause);
     pause = Math.min(pause * 1.5, longestWaitPause);
     let inTime = await pausedWithin(call, deadline, delay);
     if (inTime) {
       // The file is read again for each read, and that takes time too.
-      job = readJobFile(file, id);
+      job = readJobFile(place, id);
       inTime = machine.elapsed() <= deadline;
     }
     if (!inTime) {
@@ -897,9 +925,9 @@ async function wait(call: SealedCall, file: string, id: string, history: History
  * Every answer in request order, each verified and opened. Nothing is given
  * before the summary and the whole set of answers have passed checks 1 to 3.
  */
-async function* results(call: SealedCall, file: string, id: string): AsyncGenerator<SealedBatchResult, void, undefined> {
+async function* results(call: SealedCall, place: JobPlace, id: string): AsyncGenerator<SealedBatchResult, void, undefined> {
   const deadline = machine.elapsed() + call.timeout;
-  const job = readJobFile(file, id);
+  const job = readJobFile(place, id);
   const view = viewOf(job);
   const { document } = await readAnswering(call, view, job, deadline);
   if (!isRecord(document) || !Object.hasOwn(document, "final")) {
@@ -912,11 +940,11 @@ async function* results(call: SealedCall, file: string, id: string): AsyncGenera
     const parts = finishedRead(document);
     ({ answers } = checkAnswers(parts.summary, parts.answers, view));
   } catch (error) {
-    if (error instanceof SealedFormatError) acceptEvidence(file, job, document, view);
+    if (error instanceof SealedFormatError) acceptEvidence(place, job, document, view);
     throw error;
   }
-  accept(file, job, null);
-  const open = openerOf(readJobFile(file, id), call.resultKey);
+  accept(place, job, null);
+  const open = openerOf(readJobFile(place, id), call.resultKey);
   for (const answer of answers) {
     call.signal?.throwIfAborted();
     const plaintext = await openAnswer(answer, view, open);
@@ -933,7 +961,7 @@ async function* results(call: SealedCall, file: string, id: string): AsyncGenera
  * Checks 1 to 3 on the saved answer to a read of a finished job, without the
  * network. Nothing is opened, so a job whose result key is elsewhere verifies too.
  */
-function verifySaved(file: string, id: string, saved: Uint8Array): SealedBatchSummary {
+function verifySaved(place: JobPlace, id: string, saved: Uint8Array): SealedBatchSummary {
   const { summary, answers } = finishedRead(readApiAnswer(saved, null, "saved answer"));
-  return checkAnswers(summary, answers, viewOf(readJobFile(file, id))).summary;
+  return checkAnswers(summary, answers, viewOf(readJobFile(place, id))).summary;
 }
