@@ -5,11 +5,11 @@ import { createHash } from "node:crypto";
 import { types } from "node:util";
 import { isRecord, ownProperty } from "./records.js";
 
-const maxRequests = 50_000;
-const maxBody = 10 * 1024 * 1024;
+export const maxRequests = 50_000;
+export const maxBody = 10 * 1024 * 1024;
 const invalid = "Invalid sealed create";
 
-type Pool = {
+export type Pool = {
   max_price: string;
   finish_within: string;
   on_deadline?: string;
@@ -30,7 +30,7 @@ type Fields = {
 };
 
 // The wire sizes are independent of which primitives this runtime supports.
-function sizes(suite: string) {
+export function suiteSizes(suite: string) {
   switch (suite) {
     case "x25519-hkdf-sha256-aes-256-gcm": return { enc: 32, public: 32 };
     case "xwing-hkdf-sha256-aes-256-gcm": return { enc: 1120, public: 1216 };
@@ -62,21 +62,22 @@ function checkHex(value: string, length: number): void {
 
 // Take decoded strings only. Each permitted character is one byte in UTF-8
 // and has a literal spelling in JSON, including <, >, & and /.
-function text(value: unknown, limit: number): string {
+export function text(value: unknown, limit: number): string {
   if (typeof value !== "string" || !value || value.length > limit || /[^ -~]|["\\]/.test(value)) {
     throw new TypeError(invalid);
   }
   return value;
 }
 
-function u64(value: number): Buffer {
+export function u64(value: number): Buffer {
   const raw = Buffer.alloc(8);
   raw.writeBigUInt64BE(BigInt(value));
   return raw;
 }
 
-export function canonical(label: string, ...fields: (string | Buffer)[]): Buffer {
-  const pieces: Buffer[] = [Buffer.from("trustedrouter-sealed-v1/batch-" + label + "\0")];
+// ASCII(label) || 0x00, then each field as its length in 32 bits and its bytes.
+export function labelled(label: string, ...fields: (string | Buffer)[]): Buffer {
+  const pieces: Buffer[] = [Buffer.from("trustedrouter-sealed-v1/" + label + "\0")];
   for (const value of fields) {
     const field = typeof value === "string" ? Buffer.from(value) : value;
     const size = Buffer.alloc(4);
@@ -84,6 +85,15 @@ export function canonical(label: string, ...fields: (string | Buffer)[]): Buffer
     pieces.push(size, field);
   }
   return Buffer.concat(pieces);
+}
+
+export function canonical(label: string, ...fields: (string | Buffer)[]): Buffer {
+  return labelled("batch-" + label, ...fields);
+}
+
+// The id of a managed or Pool batch, from its header and encapsulation.
+export function batchIdOf(header: Buffer, enc: Buffer, pool: boolean): string {
+  return (pool ? "batch_pool_" : "batch_") + digest(canonical("id", header, enc)).slice(0, 32);
 }
 
 export function itemAAD(index: number): Buffer {
@@ -139,14 +149,14 @@ export function createFrame(fields: Fields) {
     throw new TypeError(invalid);
   }
   const { suite, keyId, endpoint, model, count, owner, resultSuite } = fields;
-  const encSize = sizes(suite).enc;
+  const encSize = suiteSizes(suite).enc;
   checkHex(keyId, 32);
   checkHex(owner, 64);
   text(endpoint, 256);
   text(model, 1024);
   if (!Number.isInteger(count) || count < 1 || count > maxRequests) throw new RangeError(invalid);
   const sealId = bytes(fields.sealId, 16);
-  const result = bytes(fields.resultPublic, sizes(resultSuite).public);
+  const result = bytes(fields.resultPublic, suiteSizes(resultSuite).public);
   const pool = Object.hasOwn(fields, "pool") ? poolFields(fields.pool) : undefined;
   const header = canonical("header", u64(1), suite, keyId, endpoint, model, u64(count),
     owner, sealId, resultSuite, result, pool?.block ?? Buffer.alloc(0));
@@ -164,9 +174,8 @@ export function createFrame(fields: Fields) {
       if (seal.length > 4096) throw new RangeError(invalid);
       const prefix = '{"endpoint":"' + endpoint + '","model":"' + model + '","seal":' + seal
         + (pool ? ',"pool":' + pool.json : "") + ',"requests":[';
-      const id = digest(canonical("id", header, raw)).slice(0, 32);
       return {
-        batchId: (pool ? "batch_pool_" : "batch_") + id,
+        batchId: batchIdOf(header, raw, pool !== undefined),
         body: body(prefix, count, ciphertexts),
       };
     },

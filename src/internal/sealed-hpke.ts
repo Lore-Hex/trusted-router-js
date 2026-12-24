@@ -47,8 +47,13 @@ export function x25519Public(raw: Uint8Array): Buffer {
   return bytes32(Buffer.from(pub.x, "base64url"));
 }
 
+// DeriveKeyPair of RFC 9180, 7.1.3: the raw private half that a 32-byte seed gives.
+export function x25519FromSeed(seed: Uint8Array): Buffer {
+  return derive(kem, empty, "dkp_prk", bytes32(seed), "sk", empty, 32);
+}
+
 export function generateX25519(): Buffer {
-  return derive(kem, empty, "dkp_prk", crypto.randomBytes(32), "sk", empty, 32);
+  return x25519FromSeed(crypto.randomBytes(32));
 }
 
 function exchange(raw: Uint8Array, peer: Buffer): Buffer {
@@ -59,6 +64,12 @@ function exchange(raw: Uint8Array, peer: Buffer): Buffer {
   const dh = crypto.diffieHellman({ privateKey: x25519Private(raw), publicKey });
   if (crypto.timingSafeEqual(dh, Buffer.alloc(32))) throw new Error("Invalid X25519 exchange");
   return dh;
+}
+
+// A trial exchange. Any scalar serves: X25519 clamps it, and only a point of
+// small order then gives the all-zero result that the exchange refuses.
+export function checkX25519Public(recipient: Uint8Array): void {
+  exchange(Buffer.alloc(32, 1), bytes32(recipient));
 }
 
 // The encapsulation always precedes the recipient's public bytes.
@@ -125,7 +136,14 @@ export function beginX25519(recipientBytes: Uint8Array, info: Uint8Array) {
 export function openX25519(raw: Uint8Array, enc: Uint8Array, info: Uint8Array,
                             aad: Uint8Array, ciphertext: Uint8Array): Buffer {
   if (ciphertext.length < tagSize) throw new Error("Short HPKE answer");
-  const { key, baseNonce } = x25519Schedule(decapsulateX25519(raw, enc), info);
+  return openShared(decapsulateX25519(raw, enc), info, aad, ciphertext);
+}
+
+// The same for a shared secret that a key kept elsewhere has given.
+export function openShared(shared: Uint8Array, info: Uint8Array,
+                            aad: Uint8Array, ciphertext: Uint8Array): Buffer {
+  if (ciphertext.length < tagSize) throw new Error("Short HPKE answer");
+  const { key, baseNonce } = x25519Schedule(shared, info);
   const message = Buffer.from(ciphertext);
   const decipher = crypto.createDecipheriv("aes-256-gcm", key, baseNonce, { authTagLength: tagSize });
   decipher.setAAD(aad);
