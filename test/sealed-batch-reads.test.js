@@ -1,9 +1,12 @@
 // What a client reads of a sealed batch: its state, its signed summary, its
 // answers, and the batch that it replaces, against a stand-in gateway.
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { once } from "node:events";
 import fs, {
   copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
+import net from "node:net";
 import { basename, join, relative } from "node:path";
 import test from "node:test";
 import { decapsulateX25519, generateX25519, x25519Public } from "../dist/internal/sealed-hpke.js";
@@ -225,6 +228,29 @@ test("a call given up during a pause ends with the signal's reason", async (t) =
   assert.equal(gateway.seen.length, 1);
 });
 
+test("an abort ends a read while its verified connection is set up, and closes that connection", async (t) => {
+  const { clientOf, file } = await given(t);
+  const stop = new AbortController();
+  const reason = { unit: "no Error" };
+  let closed;
+  const server = net.createServer((socket) => { // it never answers the first message of the handshake
+    closed = new Promise((resolve) => { socket.once("close", resolve); });
+    socket.on("error", () => {});
+    socket.once("data", () => { stop.abort(reason); });
+  });
+  server.listen(0, "localhost");
+  await once(server, "listening");
+  t.after(() => { server.close(); });
+  const job = await clientOf({
+    baseUrl: `https://localhost:${server.address().port}/v1`,
+    gatewayPolicy: { audience: "unit", imageDigest: `sha256:${"a".repeat(64)}`, imageReference: null },
+  }).batches.open(file());
+  const begun = performance.now();
+  await assert.rejects(job.refresh({ signal: stop.signal }), (error) => error === reason);
+  await closed;
+  assert.ok(performance.now() - begun < 10_000, "the connection is not left to its own 15 seconds");
+});
+
 // --- wait ---------------------------------------------------------------------------------------
 
 test("wait reads until the job has ended, at longer and longer pauses", async (t) => {
@@ -326,6 +352,56 @@ test("an answer that does not open ends the iteration at that answer", async (t)
   await assert.rejects(async () => { for await (const { index } of job.results()) seen.push(index); },
     refusal("SealedCheckError", "answer_open", { check: 4, index: 1 }));
   assert.deepEqual(seen, [0]);
+});
+
+/** A result key that is kept elsewhere, and is asked through `asked`. */
+function keptElsewhere(asked) {
+  const raw = generateX25519();
+  return {
+    suite: SUITE_X25519, publicKey: x25519Public(raw), name: "unit hsm slot 1",
+    decapsulate: (enc) => asked(() => decapsulateX25519(raw, enc)),
+  };
+}
+
+test("an abort between two results ends the iteration before the next answer is opened", async (t) => {
+  let asked = 0;
+  const resultKey = keptElsewhere((shared) => { asked++; return shared(); });
+  const { job } = await given(t, { more: { resultKey }, ended: true });
+  const stop = new AbortController();
+  const reason = { unit: "no Error" };
+  const results = job.results({ signal: stop.signal });
+  assert.equal((await results.next()).value.index, 0);
+  stop.abort(reason);
+  await assert.rejects(results.next(), (error) => error === reason);
+  assert.equal(asked, 1);
+  assert.deepEqual(await results.next(), { value: undefined, done: true });
+});
+
+test("an abort ends the wait for a result key that is kept elsewhere, and its late answer is dropped", async (t) => {
+  const stop = new AbortController();
+  const reason = new Error("unit: enough");
+  let answer;
+  const resultKey = keptElsewhere((shared) => {
+    stop.abort(reason);
+    return new Promise((resolve) => { answer = () => resolve(shared()); });
+  });
+  const { job } = await given(t, { more: { resultKey }, ended: true });
+  const results = job.results({ signal: stop.signal });
+  await assert.rejects(results.next(), (error) => error === reason);
+  answer();
+  assert.deepEqual(await results.next(), { value: undefined, done: true });
+});
+
+test("an abort while an answer is opened gives nothing of it", async (t) => {
+  const { job } = await given(t, { ended: true });
+  const stop = new AbortController();
+  const reason = new Error("unit: enough");
+  const { createDecipheriv } = crypto;
+  t.mock.method(crypto, "createDecipheriv", (...given_) => {
+    stop.abort(reason);
+    return createDecipheriv(...given_);
+  });
+  await assert.rejects(job.results({ signal: stop.signal }).next(), (error) => error === reason);
 });
 
 test("a job that has not ended has no results yet", async (t) => {

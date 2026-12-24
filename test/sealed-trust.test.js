@@ -313,10 +313,11 @@ test("an aborted check stops waiting, and the update goes on for the others", as
   const aborted = state.check(holder.answer(), stop.signal);
   const other = state.check();
   while (!release) await new Promise(setImmediate);
-  stop.abort(new Error("enough"));
-  await assert.rejects(aborted, /enough/);
+  const reason = { unit: "no Error" };
+  stop.abort(reason);
+  await assert.rejects(aborted, (error) => error === reason);
   release();
   assert.equal((await other).epoch.epochId, holder.epochId);
-  await assert.rejects(state.check(holder.answer(), stop.signal), /enough/);
+  await assert.rejects(state.check(holder.answer(), stop.signal), (error) => error === reason);
   assert.equal(state.updates, 1);
 });

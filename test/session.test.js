@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import dns from "node:dns";
+import { createServer as createTcpServer } from "node:net";
 import { createServer } from "node:tls";
 import test from "node:test";
 import { createServer as createHttpsServer } from "node:https";
@@ -240,6 +242,76 @@ test("verified inference sends the POST only on the verified socket", async () =
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
   }
+});
+
+for (const step of ["handshake", "attestation response", "fetch of the key set", "body of the key set", "check of the token"]) {
+  // The limit is for a wait that an abort does not end: that is to fail, and not to hang the run.
+  test(`an abort ends the set-up of a session during the ${step}, and closes the connection`, { timeout: 10_000 }, async (t) => {
+    const keyPair = await genKeypair();
+    const certSha = createHash("sha256").update(pemToDer(TEST_CERT)).digest("hex");
+    const stop = new AbortController();
+    const reason = { unit: "no Error" };
+    const abort = () => {
+      stop.abort(reason);
+      return new Promise(() => {}); // what is waited for never comes
+    };
+    let closed;
+    const accept = (socket) => {
+      closed = new Promise((resolve) => { socket.once("close", resolve); });
+      t.after(() => { socket.destroy(); });
+      socket.on("error", () => {});
+      socket.once("data", async (head) => {
+        if (step === "handshake" || step === "attestation response") return abort();
+        const exporter = socket.exportKeyingMaterial(EXPORTER_LENGTH, EXPORTER_LABEL);
+        const body = await makeAttestationBody(keyPair, { certSha, exporter, nonce: parseNonce(head.toString("latin1")) });
+        return socket.write(Buffer.concat([Buffer.from(`HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\n\r\n`), body]));
+      });
+    };
+    const server = step === "handshake" ? createTcpServer(accept)
+      : createServer({ key: TEST_KEY, cert: TEST_CERT, minVersion: "TLSv1.3" }, accept);
+    let fetched = 0;
+    t.mock.method(globalThis, "fetch", (_, init) => {
+      fetched++;
+      assert.equal(init.signal, stop.signal);
+      return step === "fetch of the key set" ? abort()
+        : Promise.resolve(new Response(new ReadableStream({ pull: abort }, { highWaterMark: 0 })));
+    });
+    await listen(server);
+    t.after(() => { server.close(); });
+    const keys = [await publicJwk(keyPair)];
+    const options = {
+      baseUrl: `https://localhost:${server.address().port}/v1`, connectIp: "127.0.0.1", ca: TEST_CERT, timeoutMs: 5_000,
+      // A set that is given is read when the token is checked.
+      jwks: step === "check of the token" ? { get keys() { stop.abort(reason); return keys; } } : null,
+      policy: { audience: "quill-cloud", imageDigest: "sha256:loopback", imageReference: "localhost/test:session" },
+      signal: stop.signal,
+    };
+    await assert.rejects(verifyGatewaySession(options), (error) => error === reason);
+    await closed;
+    assert.equal(fetched, step.endsWith("the key set") ? 1 : 0);
+    // Once it is aborted, a signal lets nothing begin.
+    const looked = t.mock.method(dns, "lookup");
+    await assert.rejects(verifyGatewaySession({ ...options, connectIp: null }), (error) => error === reason);
+    assert.equal(looked.mock.callCount(), 0);
+  });
+}
+
+test("an abort does not wait for a verification that does not listen to it, and closes its late session", async () => {
+  const stop = new AbortController();
+  const reason = new Error("unit: enough");
+  const policy = { audience: "quill-cloud", imageDigest: `sha256:${"a".repeat(64)}`, imageReference: "localhost/test:session" };
+  let finish;
+  const verify = ({ signal }) => {
+    assert.equal(signal, stop.signal);
+    stop.abort(reason);
+    return new Promise((resolve) => { finish = resolve; });
+  };
+  const init = { method: "GET", signal: stop.signal };
+  await assert.rejects(verifiedInference("https://localhost/v1/models", init, policy, verify), (error) => error === reason);
+  let destroyed = 0;
+  finish({ socket: { destroy() { destroyed++; } } });
+  await new Promise(setImmediate);
+  assert.equal(destroyed, 1);
 });
 
 test("verifyGatewaySession rejects an untrusted TLS certificate even when Node TLS verification is disabled globally", async () => {

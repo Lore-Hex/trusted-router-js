@@ -200,7 +200,7 @@ verifyGatewayAttestation(bytes, {});
 verifyReceiptKeyAttestation(bytes, { policy });
 
 const session: GatewaySession = await verifyGatewaySession({
-  baseUrl: issuer, policy, ca: "PEM certificate", timeoutMs: 5000,
+  baseUrl: issuer, policy, ca: "PEM certificate", timeoutMs: 5000, signal: new AbortController().signal,
 });
 const sessionAttestation: GatewayAttestation = await fetchAttestationAgain(session, { nonceHex: "0123" });
 const exporter: Uint8Array = session.exporter;

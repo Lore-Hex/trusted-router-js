@@ -5,6 +5,7 @@ import { Buffer } from "node:buffer";
 import https, { type RequestOptions } from "node:https";
 import tls from "node:tls";
 import { GCP_JWKS_URI } from "../attestation.js";
+import { unlessAborted } from "./abort.js";
 import {
   BUNDLE_PATH, CustodyVerifier, HOSTS, LIST_PATH, loadSigstore, MAX_CUSTODY_BUNDLE_BYTES,
   type BundleVerifier, type Pair, type Sigstore,
@@ -87,22 +88,6 @@ const production: TrustSources = {
   clock: () => Date.now() / 1000,
 };
 
-/** Stop waiting once `signal` says so. What was waited for goes on, for others that wait for it. */
-async function unlessAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-  if (!signal) return work;
-  let stop = () => {};
-  const aborted = new Promise<never>((_, reject) => {
-    stop = () => { reject(signal.reason instanceof Error ? signal.reason : new Error("The call was aborted")); };
-    if (signal.aborted) stop();
-    else signal.addEventListener("abort", stop, { once: true });
-  });
-  try {
-    return await Promise.race([work, aborted]);
-  } finally {
-    signal.removeEventListener("abort", stop);
-  }
-}
-
 /**
  * All six steps, on evidence that this checker fetches for itself: Google's key
  * set, then the custody list and its bundle from each trust host. A host that
@@ -165,7 +150,7 @@ export class ProductionSealingKeyChecker implements SealingKeyChecker {
 
   async #verifier(signal?: AbortSignal): Promise<CustodyVerifier> {
     if (this.#updateDue()) {
-      // Checks that run at the same time share one update.
+      // Checks that run at the same time share one update, which goes on when one of them is aborted.
       this.#updating ??= this.#update().finally(() => { this.#updating = null; });
       await unlessAborted(this.#updating, signal);
     }

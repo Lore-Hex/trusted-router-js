@@ -1,3 +1,4 @@
+import { unlessAborted } from "./internal/abort.js";
 import { errorText } from "./internal/records.js";
 import {
   AttestationVerificationError,
@@ -26,6 +27,8 @@ export interface VerifyGatewaySessionOptions {
   timeoutMs?: number;
   /** Optional trust roots, useful for verified loopback tests. */
   ca?: import("node:tls").ConnectionOptions["ca"] | null;
+  /** Ends the set-up at any step: the connection is closed, and the promise is rejected with the signal's reason. */
+  signal?: AbortSignal | null;
 }
 
 interface GatewayUrl {
@@ -79,12 +82,14 @@ export async function verifyGatewaySession({
   connectIp = null,
   timeoutMs = 15_000,
   ca = null,
+  signal = null,
 }: Partial<VerifyGatewaySessionOptions> = {}): Promise<GatewaySession> {
   if (!policy) {
     throw new AttestationVerificationError("policy is required");
   }
   const { randomBytes, tlsConnect } = await loadNodeRuntime();
   const meta = parseGatewayUrl(baseUrl);
+  signal?.throwIfAborted();
   const socket = tlsConnect({
     host: connectIp || meta.host,
     port: meta.port,
@@ -98,7 +103,7 @@ export async function verifyGatewaySession({
 
   let keepSocket = false;
   try {
-    await waitForSecureConnect(socket, timeoutMs);
+    await unlessAborted(waitForSecureConnect(socket, timeoutMs), signal);
     assertTlsAuthorized(socket);
     // Node TLS accepts an omitted context; older @types/node requires a third argument.
     const exporter = (socket.exportKeyingMaterial as ExportKeyingMaterial)(EXPORTER_LENGTH, EXPORTER_LABEL);
@@ -108,11 +113,11 @@ export async function verifyGatewaySession({
     }
     const leafDer = new Uint8Array(peer.raw);
     const nonceHex = randomBytes(EXPORTER_LENGTH).toString("hex");
-    const document = await fetchAttestationDocument(socket, {
+    const document = await unlessAborted(fetchAttestationDocument(socket, {
       ...meta,
       nonceHex,
       timeoutMs,
-    });
+    }), signal);
     const attestation = await verifyGatewayAttestation(document, {
       policy,
       nonceHex,
@@ -120,8 +125,9 @@ export async function verifyGatewaySession({
       tlsExporter: exporter,
       jwks,
       jwksUrl,
+      signal,
     });
-    await assertSocketPinnable(socket, socketState);
+    await unlessAborted(assertSocketPinnable(socket, socketState), signal);
     const session = { attestation, socket, exporter, leafDer };
     sessionMeta.set(session, {
       ...meta,

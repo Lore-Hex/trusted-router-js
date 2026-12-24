@@ -25,6 +25,7 @@
  * member.
  */
 import type { TrustedRouter } from "./client.js";
+import { unlessAborted } from "./internal/abort.js";
 import { isRecord, requireRecord } from "./internal/records.js";
 import type { ReplacedBatch } from "./internal/sealed-errors.js";
 import { errorChain } from "./internal/telemetry.js";
@@ -124,7 +125,11 @@ export interface SealedBatchCallOptions {
    * and one under way is not cut short.
    */
   timeout?: number;
-  /** Ends the call, and the request under way. The job file stays as it is. */
+  /**
+   * Ends the call, whatever it waits for: the promise is rejected with the
+   * signal's reason. What a request under way, or your own result key, gives
+   * after that is dropped. The job file stays as it is.
+   */
   signal?: AbortSignal;
 }
 
@@ -250,19 +255,27 @@ function failureOf(error: unknown): { code: string | null; name: string } {
   };
 }
 
+/** Let go of what is left of a body, without waiting for it. */
+function letGo(rest: { cancel(): Promise<void> } | null | undefined): void {
+  rest?.cancel().catch(() => {});
+}
+
 /** The body, read no further than the chunk that takes it past `limit`. */
-async function bodyUpTo(response: Response, limit: number): Promise<Uint8Array[]> {
+async function bodyUpTo(response: Response, limit: number, signal: AbortSignal | null): Promise<Uint8Array[]> {
   const reader = response.body?.getReader();
   if (!reader) return [];
   const chunks: Uint8Array[] = [];
-  for (let size = 0; size <= limit;) {
-    const { done, value } = await reader.read();
-    if (done) return chunks;
-    chunks.push(value);
-    size += value.length;
+  try {
+    for (let size = 0; size <= limit;) {
+      const { done, value } = await unlessAborted(reader.read(), signal);
+      if (done) break;
+      chunks.push(value);
+      size += value.length;
+    }
+    return chunks;
+  } finally {
+    letGo(reader);
   }
-  await reader.cancel();
-  return chunks;
 }
 
 function requestInit(client: TrustedRouter, request: SealedRequest): RequestInit {
@@ -293,13 +306,15 @@ async function send(client: TrustedRouter, request: SealedRequest, signal: Abort
   if (!anonymous) requirePolicy(client, { model });
   const init: RequestInit = { ...requestInit(client, request), ...(signal ? { signal } : {}) };
   try {
-    const response = anonymous ? await client.fetch(url, init) : await exchange(client, url, init);
+    // A fetch of the caller's need not listen to the signal, nor the stream that it gives.
+    const sent = anonymous ? client.fetch(url, init) : exchange(client, url, init);
+    const response = await unlessAborted(sent, signal, ({ body }) => { letGo(body); });
     const { status, headers } = response;
     if (anonymous && status !== 200) {
-      await response.body?.cancel();
+      letGo(response.body);
       return { status, retryAfter: null, chunks: [] };
     }
-    return { status, retryAfter: parseRetryAfter(headers), chunks: await bodyUpTo(response, limit) };
+    return { status, retryAfter: parseRetryAfter(headers), chunks: await bodyUpTo(response, limit, signal) };
   } catch (error) {
     signal?.throwIfAborted();
     const { code, name } = failureOf(error);

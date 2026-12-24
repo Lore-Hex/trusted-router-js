@@ -23,6 +23,7 @@
  * Node 20+ and any modern browser.
  */
 
+import { unlessAborted } from "./internal/abort.js";
 import { isRecord, errorText } from "./internal/records.js";
 import { fetchTrustRelease, DEFAULT_TRUST_RELEASE_URL } from "./internal/trust.js";
 
@@ -127,6 +128,8 @@ interface VerifyGatewayAttestationOptions extends JwtVerificationOptions {
   nonceHex?: string | null;
   tlsCertDer?: Uint8Array | null;
   tlsExporter?: Uint8Array | null;
+  /** Ends the fetch of the JWKS, where one is made: the promise is rejected with the signal's reason. */
+  signal?: AbortSignal | null;
 }
 
 interface VerifyGatewayAttestationDocumentOptions extends JwtVerificationOptions {
@@ -283,11 +286,12 @@ export async function verifyGatewayAttestation(document: Uint8Array | string, {
   jwks = null,
   jwksUrl = GCP_JWKS_URI,
   fetchImpl = globalThis.fetch,
+  signal = null,
 }: Partial<VerifyGatewayAttestationOptions> = {}): Promise<GatewayAttestation> {
   if (!policy) {
     throw new AttestationVerificationError("policy is required");
   }
-  const payload = await verifiedJwtClaims(document, { jwks, jwksUrl, fetchImpl });
+  const payload = await verifiedJwtClaims(document, { jwks, jwksUrl, fetchImpl }, signal);
   return await checkClaims(payload, {
     policy,
     nonceHex,
@@ -471,18 +475,19 @@ function parseJwt(document: Uint8Array | string) {
   return { header, payload, signingInput, signature };
 }
 
-async function fetchJwks(url: string, fetchImpl: typeof fetch): Promise<Jwks> {
+async function fetchJwks(url: string, fetchImpl: typeof fetch, signal: AbortSignal | null): Promise<Jwks> {
   const fetcher = fetchImpl ?? globalThis.fetch;
   if (!fetcher) {
     throw new AttestationVerificationError("no fetch available to load JWKS");
   }
-  const response = await fetcher(url);
+  const sent = signal ? fetcher(url, { signal }) : fetcher(url);
+  const response = await unlessAborted(sent, signal, ({ body }) => body?.cancel());
   if (!response.ok) {
     throw new AttestationVerificationError(
       `JWKS fetch returned HTTP ${response.status}`,
     );
   }
-  const data: unknown = await response.json();
+  const data: unknown = await unlessAborted<unknown>(response.json(), signal);
   if (!isRecord(data) || !Array.isArray(data.keys) || !data.keys.every(isRecord)) {
     throw new AttestationVerificationError("JWKS response missing `keys` array");
   }
@@ -542,10 +547,11 @@ async function verifyRs256(
 async function verifiedJwtClaims(
   document: Uint8Array | string,
   { jwks, jwksUrl, fetchImpl }: Required<JwtVerificationOptions>,
+  signal: AbortSignal | null = null,
 ) {
   const { header, payload, signingInput, signature } = parseJwt(document);
   if (!jwks) {
-    jwks = await fetchJwks(jwksUrl, fetchImpl);
+    jwks = await fetchJwks(jwksUrl, fetchImpl, signal);
   }
   if (!isRecord(header) || !isRecord(payload)) {
     throw new AttestationVerificationError("JWT header and claims must be objects");

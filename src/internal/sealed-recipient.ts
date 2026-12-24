@@ -4,6 +4,7 @@
 import { Buffer } from "node:buffer";
 import { types } from "node:util";
 import type { ExternalResultKey } from "../batches.js";
+import { unlessAborted } from "./abort.js";
 import { SealedCryptoUnavailableError, SealedFormatError } from "./sealed-errors.js";
 import { suiteInfo, SUITE_X25519 } from "./sealed-formats.js";
 import { checkX25519Public, openShared, openX25519, x25519FromSeed, x25519Public } from "./sealed-hpke.js";
@@ -51,11 +52,14 @@ export function openWithSeed(suite: string, seed: Buffer): Open {
   };
 }
 
-/** What the caller's key throws is the caller's own error, and goes on as it is. */
-export function openWithExternal(external: ExternalResultKey): Open {
+/**
+ * What the caller's key throws is the caller's own error, and goes on as it is.
+ * What it gives after an abort is not looked at.
+ */
+export function openWithExternal(external: ExternalResultKey, signal: AbortSignal | null = null): Open {
   requireSuite(external.suite);
   return async (enc, info, ciphertext) => {
-    const shared: unknown = await external.decapsulate(Buffer.from(enc));
+    const shared: unknown = await unlessAborted(external.decapsulate(Buffer.from(enc)), signal);
     if (!types.isUint8Array(shared) || shared.length !== 32) {
       throw new TypeError("decapsulate must return the KEM's shared secret, 32 bytes");
     }

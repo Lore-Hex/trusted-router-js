@@ -1,4 +1,5 @@
 import type { AttestationPolicy } from "../attestation.js";
+import { unlessAborted } from "./abort.js";
 import { isRecord } from "./records.js";
 
 export function needsVerifiedInference(base: string, body: unknown): boolean {
@@ -32,7 +33,9 @@ export async function verifiedInference(url: string, init: RequestInit, policy: 
     import(streamModule) as Promise<typeof import("node:stream")>,
   ]);
   init.signal?.throwIfAborted();
-  const {socket} = await (verify ?? verifyGatewaySession)({baseUrl: target.origin, policy});
+  const opened = (verify ?? verifyGatewaySession)({baseUrl: target.origin, policy, ...(init.signal ? {signal: init.signal} : {})});
+  // A session that is there only after the abort is of no use to anyone.
+  const {socket} = await unlessAborted(opened, init.signal, late => { late.socket.destroy(); });
   try {
     init.signal?.throwIfAborted();
     if (socket.readableLength !== 0) throw new Error("Unexpected bytes after attestation.");

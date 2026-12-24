@@ -6,6 +6,8 @@ import fs, {
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { SUITE_X25519 } from "../dist/internal/sealed-formats.js";
+import { generateX25519, x25519Public } from "../dist/internal/sealed-hpke.js";
 import { signingPair } from "./support/sealed-evidence.js";
 import { folderFails, meanwhile } from "./support/sealed-files.js";
 import { caller, lost, orders, refusal, refuse, reply, unknownSeal, wire, world } from "./support/sealed-gateway.js";
@@ -627,6 +629,53 @@ test("a call that is given up ends with the signal's reason, and the files stay"
   }
 });
 
+for (const [name, at, status] of [["the sealing key", "keyAnswers", 200], ["a create", "createAnswers", 202]]) {
+  test(`an abort ends the wait for an answer to ${name}, though the fetch does not listen to it`, async (t) => {
+    const { gateway, create } = world(t);
+    const stop = new AbortController();
+    const reason = { unit: "no Error" };
+    let answer;
+    gateway[at].push(() => {
+      stop.abort(reason);
+      return new Promise((resolve) => { answer = resolve; });
+    });
+    await assert.rejects(create({ signal: stop.signal }), (error) => error === reason);
+    let cancelled = false;
+    answer(new Response(new ReadableStream({ cancel() { cancelled = true; } }), { status }));
+    await new Promise(setImmediate);
+    assert.ok(cancelled, "the late answer is let go of");
+  });
+
+  test(`an abort ends the reading of an answer to ${name}, though its stream stays open`, async (t) => {
+    const { gateway, create } = world(t);
+    const stop = new AbortController();
+    const reason = new Error("unit: enough");
+    let cancelled = false;
+    gateway[at].push(() => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(Buffer.from("{")); },
+      pull() {
+        stop.abort(reason);
+        return new Promise(() => {});
+      },
+      cancel() { cancelled = true; },
+    }), { status }));
+    await assert.rejects(create({ signal: stop.signal }), (error) => error === reason);
+    assert.ok(cancelled);
+  });
+}
+
+test("a stream that does not end when it is cancelled holds nothing up", async (t) => {
+  const { gateway, create } = world(t);
+  const open = (status) => new Response(new ReadableStream({ cancel: () => new Promise(() => {}) }), { status });
+  gateway.keyAnswers.push(() => open(503));
+  await assert.rejects(create(), refusal("SealingKeyError", "sealing_key_unavailable", { step: 1 }));
+  const large = new ReadableStream({
+    pull(controller) { controller.enqueue(new Uint8Array(1024 * 1024 + 1)); }, cancel: () => new Promise(() => {}),
+  });
+  gateway.keyAnswers.push(() => new Response(large));
+  await assert.rejects(create(), refusal("SealingKeyError", "invalid_envelope", { step: 1 }));
+});
+
 // --- a create that is refused -----------------------------------------------------------------
 
 test("a signed refusal ends the create when nothing signed is found by the id", async (t) => {
@@ -685,6 +734,22 @@ test("a request that is not valid is named by the detail that the gateway sealed
     outcome: "rejected", index: 1, rule: "unit_rule", detailMessage: "messages must not be empty", jobFile: file(), statusCode: 400,
   }, /^request 1 is not valid \(unit_rule\): messages must not be empty$/));
   assert.deepEqual([stored().state, existsSync(body())], ["sealed", true]);
+});
+
+test("an abort ends the wait for a result key that is kept elsewhere", async (t) => {
+  const { gateway, create, stored } = world(t);
+  const stop = new AbortController();
+  const reason = new Error("unit: enough");
+  const resultKey = {
+    suite: SUITE_X25519, publicKey: x25519Public(generateX25519()), name: "unit",
+    decapsulate: () => {
+      stop.abort(reason);
+      return new Promise(() => {});
+    },
+  };
+  gateway.createAnswers.push((request) => gateway.detail(request, detail));
+  await assert.rejects(create({ resultKey, signal: stop.signal }), (error) => error === reason);
+  assert.equal(stored().state, "sealed");
 });
 
 for (const [name, answer, why] of [

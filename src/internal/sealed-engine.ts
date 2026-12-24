@@ -142,14 +142,14 @@ export const oldPlace = (file: string | URL): JobPlace => placeOfJob(pathOf(file
 const viewOf = ({ header, enc, epoch }: JobFile): BatchView =>
   batchView({ header, enc, epoch: epoch.id, signingPublic: epoch.resultSigningKey });
 
-/** Opens with the job file's seed, or with the caller's key. */
-function openerOf({ resultKey }: JobFile, external: ExternalResultKey | null): Open {
+/** Opens with the job file's seed, or with the caller's key, which is waited for until the call is aborted. */
+function openerOf({ resultKey }: JobFile, { resultKey: external, signal }: SealedCall): Open {
   if (resultKey.privateSeed !== null) return openWithSeed(resultKey.suite, resultKey.privateSeed);
   if (external === null) {
     throw new SealedJobFileError(`the job's result key is kept elsewhere (${resultKey.external}); `
       + "pass it as resultKey to open its answers", "result_key_missing");
   }
-  return openWithExternal(external);
+  return openWithExternal(external, signal);
 }
 
 /**
@@ -623,7 +623,7 @@ async function send(call: SealedCall, place: JobPlace, job: JobFile, body: Buffe
           + `through. ${mayExist}`, outcome.reason, file, 409);
       }
       case "rejected":
-        throw await rejected(reply, view, job, file, call.resultKey);
+        throw await rejected(call, reply, view, job, file);
       case "not_taken": {
         const current = readJobFile(place, job.batchId);
         if (current.state === "accepted") return current; // another sending of this body was accepted
@@ -685,12 +685,11 @@ function stopped({ kind, reason, detail }: No, status: number | null, file: stri
     + "nothing about the batch.", reason, kind, file, status);
 }
 
-async function rejected(reply: Reply, view: BatchView, job: JobFile, file: string,
-                        external: ExternalResultKey | null): Promise<SealedCreateError> {
+async function rejected(call: SealedCall, reply: Reply, view: BatchView, job: JobFile, file: string): Promise<SealedCreateError> {
   try {
     const signed = verifyCreateReply(view, 400, answered(reply) ? reply.body : Buffer.alloc(0));
     if (signed.kind !== "signed-detail") throw new SealedFormatError("rejected_answer");
-    const detail = await signed.open(openerOf(job, external));
+    const detail = await signed.open(openerOf(job, call));
     return new SealedRequestRejectedError(`request ${detail.index} is not valid (${detail.rule}): ${detail.message}`,
       detail, file);
   } catch (error) {
@@ -944,10 +943,11 @@ async function* results(call: SealedCall, place: JobPlace, id: string): AsyncGen
     throw error;
   }
   accept(place, job, null);
-  const open = openerOf(readJobFile(place, id), call.resultKey);
+  const open = openerOf(readJobFile(place, id), call);
   for (const answer of answers) {
-    call.signal?.throwIfAborted();
+    call.signal?.throwIfAborted(); // since the answer before was given
     const plaintext = await openAnswer(answer, view, open);
+    call.signal?.throwIfAborted(); // while this one was opened
     const item = isUtf8(plaintext) ? parseJson(plaintext.toString("utf8")) : null;
     const customId = memberOf(item, "custom_id");
     yield {
