@@ -615,18 +615,37 @@ test("key set: it is read the same with a signal and without one, from a stream 
   const jwks = { keys: [await publicJwk(kp, kid)] };
   const jwt = await makeJwt(kp, await goodClaims(), { kid });
   const bytes = enc(JSON.stringify(jwks));
-  const inParts = () => new Response(new ReadableStream({
+  const inParts = (all) => new Response(new ReadableStream({
     start(controller) {
-      for (let at = 0; at < bytes.length; at++) controller.enqueue(bytes.slice(at, at + 1));
+      for (const byte of all) controller.enqueue(Uint8Array.of(byte));
       controller.close();
     },
   }));
   for (const signal of [null, new AbortController().signal]) {
-    for (const answer of [inParts, () => ({ ok: true, json: async () => jwks }), () => ({ ok: true, body: {}, json: async () => jwks })]) {
-      assert.equal((await fetchedWith(async () => answer(), signal, jwt)).issuer, GCP_ISSUER);
-    }
+    for (const answer of [
+      () => inParts(bytes), () => inParts([0xef, 0xbb, 0xbf, ...bytes]), // a byte order mark
+      () => ({ ok: true, json: async () => jwks }), () => ({ ok: true, body: {}, json: async () => jwks }),
+    ]) assert.equal((await fetchedWith(async () => answer(), signal, jwt)).issuer, GCP_ISSUER);
+    // No JSON at all, and a set with half a letter behind it.
+    for (const all of [enc("no"), [...bytes, 0xc3]]) await assert.rejects(fetchedWith(async () => inParts(all), signal, jwt), SyntaxError);
   }
-  await assert.rejects(fetchedWith(async () => new Response("no"), new AbortController().signal), SyntaxError);
+});
+
+test("key set: a fetch of the caller's is enough where there is no global Response and no Blob", async (t) => {
+  const kp = await genKeypair();
+  const [jwt, jwks] = [await makeJwt(kp, await goodClaims()), { keys: [await publicJwk(kp)] }];
+  const answer = () => ({
+    ok: true, json: async () => jwks,
+    body: new ReadableStream({ start(controller) { controller.enqueue(enc(JSON.stringify(jwks))); controller.close(); } }),
+  });
+  for (const name of ["Response", "Blob"]) {
+    const own = Object.getOwnPropertyDescriptor(globalThis, name);
+    t.after(() => Object.defineProperty(globalThis, name, own));
+    delete globalThis[name];
+  }
+  for (const signal of [null, new AbortController().signal]) {
+    assert.equal((await fetchedWith(async () => answer(), signal, jwt)).issuer, GCP_ISSUER);
+  }
 });
 
 test("Boundary audit: RSA JWK fields must be strings", async () => {

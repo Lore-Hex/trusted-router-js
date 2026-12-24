@@ -561,6 +561,9 @@ group("attestation.ts", "attestation", [
   ["a key set that comes after an abort", "key set: an abort does not wait for a fetch that does not listen", "sent, signal, ({ body }) => { letGo(body); })", "sent, signal)"],
   ["an abort in the key set's body", "key set: an abort gives its stream back", 'if (!signal || typeof response.body?.getReader !== "function")', "if (true)"],
   ["a key set without a stream", "key set: it is read the same with a signal and without one", 'if (!signal || typeof response.body?.getReader !== "function")', "if (!signal)"],
+  ["a letter of the key set in two parts", "key set: it is read the same with a signal and without one", "decoder.decode(chunk, { stream: true })", "decoder.decode(chunk)"],
+  ["half a letter at the end of the key set", "key set: it is read the same with a signal and without one", "text + decoder.decode()", "text"],
+  ["a key set without a global Response", "key set: a fetch of the caller's is enough where there is no global Response", "return JSON.parse(text + decoder.decode());", "return new Response(new Blob([text + decoder.decode()])).json();"],
   ["an unsuccessful answer with the key set", "key set: an answer that is no success is given back unread", "    letGo(response.body);\n", ""],
 ]);
 const deaf = "an abort does not wait for a verification that does not listen to it";

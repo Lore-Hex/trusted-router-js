@@ -499,13 +499,15 @@ async function fetchJwks(url: string, fetchImpl: typeof fetch, signal: AbortSign
 
 /**
  * What `response.json()` gives. That keeps the stream to itself until its end, so
- * a body that an abort may end is read here first. A stand-in for a Response, or
- * one of another library, need not have a stream that can be read so.
+ * a body that an abort may end is read and decoded here. A stand-in for a
+ * Response, or one of another library, need not have a stream that can be read so.
  */
 async function jsonOf(response: Response, signal: AbortSignal | null): Promise<unknown> {
   if (!signal || typeof response.body?.getReader !== "function") return unlessAborted<unknown>(response.json(), signal);
-  const chunks = await bodyUpTo(response, Infinity, signal);
-  return new Response(new Blob(chunks as BlobPart[])).json();
+  const decoder = new TextDecoder();
+  let text = "";
+  for (const chunk of await bodyUpTo(response, Infinity, signal)) text += decoder.decode(chunk, { stream: true });
+  return JSON.parse(text + decoder.decode());
 }
 
 async function verifyRs256(
