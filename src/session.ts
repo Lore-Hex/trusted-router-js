@@ -1,3 +1,4 @@
+import { unlessAborted } from "./internal/abort.js";
 import { errorText } from "./internal/records.js";
 import {
   AttestationVerificationError,
@@ -26,6 +27,8 @@ export interface VerifyGatewaySessionOptions {
   timeoutMs?: number;
   /** Optional trust roots, useful for verified loopback tests. */
   ca?: import("node:tls").ConnectionOptions["ca"] | null;
+  /** Ends the set-up at any step: the connection is closed, and the promise is rejected with the signal's reason. */
+  signal?: AbortSignal | null;
 }
 
 interface GatewayUrl {
@@ -79,12 +82,14 @@ export async function verifyGatewaySession({
   connectIp = null,
   timeoutMs = 15_000,
   ca = null,
+  signal = null,
 }: Partial<VerifyGatewaySessionOptions> = {}): Promise<GatewaySession> {
   if (!policy) {
     throw new AttestationVerificationError("policy is required");
   }
   const { randomBytes, tlsConnect } = await loadNodeRuntime();
   const meta = parseGatewayUrl(baseUrl);
+  signal?.throwIfAborted();
   const socket = tlsConnect({
     host: connectIp || meta.host,
     port: meta.port,
@@ -98,7 +103,7 @@ export async function verifyGatewaySession({
 
   let keepSocket = false;
   try {
-    await waitForSecureConnect(socket, timeoutMs);
+    await unlessAborted(waitForSecureConnect(socket, timeoutMs), signal);
     assertTlsAuthorized(socket);
     // Node TLS accepts an omitted context; older @types/node requires a third argument.
     const exporter = (socket.exportKeyingMaterial as ExportKeyingMaterial)(EXPORTER_LENGTH, EXPORTER_LABEL);
@@ -108,20 +113,23 @@ export async function verifyGatewaySession({
     }
     const leafDer = new Uint8Array(peer.raw);
     const nonceHex = randomBytes(EXPORTER_LENGTH).toString("hex");
-    const document = await fetchAttestationDocument(socket, {
+    const document = await unlessAborted(fetchAttestationDocument(socket, {
       ...meta,
       nonceHex,
       timeoutMs,
-    });
-    const attestation = await verifyGatewayAttestation(document, {
+    }), signal);
+    const checking = verifyGatewayAttestation(document, {
       policy,
       nonceHex,
       tlsCertDer: leafDer,
       tlsExporter: exporter,
       jwks,
       jwksUrl,
+      signal,
     });
-    await assertSocketPinnable(socket, socketState);
+    // The signal ends its fetch of the key set. Its cryptography takes no signal, so the wait for that ends here.
+    const attestation = await unlessAborted(checking, signal);
+    await unlessAborted(assertSocketPinnable(socket, socketState), signal);
     const session = { attestation, socket, exporter, leafDer };
     sessionMeta.set(session, {
       ...meta,
@@ -265,8 +273,13 @@ function watchSocketState(socket: TLSSocket) {
   const onClose = () => {
     state.closed = true;
   };
+  // Until the session is given out nobody else can listen to its socket. Between
+  // the steps of the set-up an error would go unheard, which ends the process. It
+  // destroys the socket, and that is what assertSocketPinnable refuses.
+  const onError = () => {};
   socket.once("end", onEnd);
   socket.once("close", onClose);
+  socket.on("error", onError);
   return {
     get ended() {
       return state.ended;
@@ -277,6 +290,7 @@ function watchSocketState(socket: TLSSocket) {
     cleanup() {
       socket.off("end", onEnd);
       socket.off("close", onClose);
+      socket.off("error", onError);
     },
   };
 }

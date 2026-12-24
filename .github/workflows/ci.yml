@@ -35,9 +35,16 @@ jobs:
           node-version: "22.23.4"
           cache: npm
       - run: npm ci
+      # The tests of real signatures need the @sigstore packages, which this
+      # library only names as optional peers. The npm of this Node version ships
+      # those versions, so this job tests with npm's own copies. Where the folder
+      # does not hold them, the tests fail and are not skipped.
+      - run: echo "SIGSTORE_PACKAGES=$(npm root -g)/npm/node_modules" >> "$GITHUB_ENV"
       - run: npm run build
       - run: npm run check
       - run: npm test
+      # Among these are the rows that the job above reports as not run.
+      - run: npm run test:mutations -- "sealed-custody:"
 
   sealed-create-vectors:
     permissions:

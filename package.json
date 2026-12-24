@@ -5,6 +5,9 @@
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "browser": {
+    "./dist/internal/sealed-engine.js": false
+  },
   "bin": {
     "trustedrouter": "./dist/cli.js"
   },
@@ -74,6 +77,22 @@
     "attested",
     "confidential-computing"
   ],
+  "peerDependencies": {
+    "@sigstore/bundle": "^3.1.0",
+    "@sigstore/tuf": "^3.1.1",
+    "@sigstore/verify": "^2.1.1"
+  },
+  "peerDependenciesMeta": {
+    "@sigstore/bundle": {
+      "optional": true
+    },
+    "@sigstore/tuf": {
+      "optional": true
+    },
+    "@sigstore/verify": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@arethetypeswrong/cli": "^0.18.5",
     "@types/node": "^20.17.9",

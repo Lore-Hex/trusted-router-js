@@ -1,0 +1,9 @@
+{
+  "source": "Lore-Hex/trusted-router-py tests/fixtures/stage-d-accepted.json and its .bundle",
+  "commit": "0f4b6607127fe9755e2911286eb0cbb2aab1ab99",
+  "about": "A public document of the gateway's repository, signed by its release workflow through Sigstore. It is not a custody list.",
+  "files": {
+    "accepted-images.json": "33011aa4a6d7629b3bd53091e2b9315b3e9a6e5e6b5d642241859b539f1447d7",
+    "accepted-images.json.bundle": "c8823ea7e7431800ffd5db2b3d603d2b4235b2ac749564149f9f7c06703d7724"
+  }
+}

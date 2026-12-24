@@ -1,5 +1,53 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `client.batches`: batches, sealed by default, as a preview, for the gateway's
+  four batch endpoints. `create` checks the sealing key, seals every request on this
+  machine, writes a job file and the sealed body before it sends the batch, and
+  accepts the batch only on what the key's epoch signed for it. `refresh` and `wait`
+  check the receipt of a running job, and the signed summary alone of one that has
+  ended. `results` gives nothing until the summary and the whole set of answers have
+  passed their checks, and `verify` makes those checks on a saved answer without the
+  network. A create whose outcome is not known is sent again byte for byte, always
+  with the API key that the call began with, and the library never seals the same
+  requests twice by itself. `replaces` names a job whose requests are sealed again on
+  your word. `createUnsealed` and `retrieveUnsealed` are today's unsealed batches.
+- The job file is the one of the Python and Go clients: a job with an X25519 result
+  key can be handed from one client to another. A job file that holds the private seed
+  of an X-Wing result key cannot be opened here. The file holds the private half of
+  the result key, unless you keep that elsewhere. On Linux and macOS it is created
+  readable by its owner only; on Windows it takes the access rules of its folder. A
+  new job never writes over a file that is there.
+- A new sealed batch needs `@sigstore/bundle`, `@sigstore/tuf` and
+  `@sigstore/verify`, which are optional peer dependencies. They are loaded when a
+  batch is sealed and at no other time. Without them `create` refuses
+  (`SealingKeyError`, step 4, `sigstore_missing`) before anything is fetched. The
+  package still has no runtime dependencies of its own.
+- What goes wrong with a sealed batch has a family of errors of its own,
+  `SealedBatchError`, each with a stable `reason`.
+- `verifyGatewaySession()` and `verifyGatewayAttestation()` take a `signal`. An abort
+  of a request on a verified connection now also ends the set-up of that connection.
+
+Limits of the first version: Node only (a bundle for a browser leaves the sealed
+part out, and a sealed call there says so), the X25519 suite only, no sealed Pool
+orders, and complete results only. The README has the whole list.
+
+### Fixed
+
+- A connection that is reset while `verifyGatewaySession()` fetches the key set now
+  rejects the promise. The error went unheard before, which ended the process.
+- The body of an unsuccessful answer to the fetch of the key set is cancelled at
+  once where it is a web stream, as `fetch` gives it. It used to stay open, unread.
+
+### Internal
+
+- The gateway's shared sealed batch vectors are copied into
+  `test/fixtures/sealed-batches/`, with their source noted, and every case that
+  applies is run.
+
 ## 0.11.1
 
 - Includes the verified inference SDK changes from the unpublished 0.11.0 tag.

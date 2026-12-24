@@ -542,6 +542,112 @@ test("Boundary audit: JWKS fetched and supplied keys must be records", async () 
   }
 });
 
+// ---- the fetch of the key set, with a signal and without one ----------------
+
+/** A stream that gives what `pull` puts into it, and counts what is asked of it. */
+function counted(pull = () => {}) {
+  const counts = { pulls: 0, cancellations: 0 };
+  const stream = new ReadableStream({
+    pull(controller) { counts.pulls++; return pull(controller); },
+    cancel() { counts.cancellations++; },
+  }, { highWaterMark: 0 });
+  return { counts, stream };
+}
+/** A document that gets as far as the fetch of the key set. */
+const unchecked = [b64url(enc("{}")), b64url(enc("{}")), ""].join(".");
+const fetchedWith = (fetchImpl, signal, document = unchecked) => verifyGatewayAttestation(document, {
+  policy: { audience: "quill-cloud", imageDigest: "sha256:abc123", imageReference: null }, tlsCertDer: FAKE_CERT, fetchImpl, signal,
+});
+const reason = { unit: "no Error" };
+const isReason = (error) => error === reason;
+
+test("key set: a signal that has fired already calls no fetch", async () => {
+  let calls = 0;
+  await assert.rejects(fetchedWith(() => { calls++; return Response.json({ keys: [] }); }, AbortSignal.abort(reason)), isReason);
+  assert.equal(calls, 0);
+});
+
+test("key set: an abort gives its stream back, and nothing more is asked of it", { timeout: 10_000 }, async () => {
+  const stop = new AbortController();
+  let late;
+  const { counts, stream } = counted((controller) => {
+    stop.abort(reason);
+    return new Promise((resolve) => {
+      late = () => {
+        try { controller.enqueue(enc("{}")); } catch { /* it has been cancelled */ }
+        resolve();
+      };
+    });
+  });
+  await assert.rejects(fetchedWith(async () => new Response(stream), stop.signal), isReason);
+  assert.deepEqual(counts, { pulls: 1, cancellations: 1 });
+  late();
+  await new Promise(setImmediate);
+  assert.deepEqual(counts, { pulls: 1, cancellations: 1 });
+});
+
+test("key set: an abort does not wait for a fetch that does not listen, and gives its late answer back", { timeout: 10_000 }, async () => {
+  const stop = new AbortController();
+  let answer;
+  const held = () => { stop.abort(reason); return new Promise((resolve) => { answer = resolve; }); };
+  await assert.rejects(fetchedWith(held, stop.signal), isReason);
+  const { counts, stream } = counted();
+  answer(new Response(stream));
+  await new Promise(setImmediate);
+  assert.deepEqual(counts, { pulls: 0, cancellations: 1 });
+});
+
+test("key set: an answer that is no success is given back unread", async () => {
+  for (const signal of [null, new AbortController().signal]) {
+    const { counts, stream } = counted();
+    const others = [undefined, null, {}, { cancel() {} }, { cancel() { throw new Error("unit"); } }];
+    for (const answer of [new Response(stream, { status: 503 }), ...others.map((body) => ({ ok: false, status: 503, body }))]) {
+      await assert.rejects(fetchedWith(async () => answer, signal),
+        (error) => error instanceof AttestationVerificationError && /JWKS fetch returned HTTP 503/.test(error.message));
+    }
+    assert.deepEqual(counts, { pulls: 0, cancellations: 1 });
+  }
+});
+
+test("key set: it is read the same with a signal and without one, from a stream or from what stands in for a Response", async () => {
+  const kp = await genKeypair();
+  const kid = "cl\u00e9"; // two bytes for one letter
+  const jwks = { keys: [await publicJwk(kp, kid)] };
+  const jwt = await makeJwt(kp, await goodClaims(), { kid });
+  const bytes = enc(JSON.stringify(jwks));
+  const inParts = (all) => new Response(new ReadableStream({
+    start(controller) {
+      for (const byte of all) controller.enqueue(Uint8Array.of(byte));
+      controller.close();
+    },
+  }));
+  for (const signal of [null, new AbortController().signal]) {
+    for (const answer of [
+      () => inParts(bytes), () => inParts([0xef, 0xbb, 0xbf, ...bytes]), // a byte order mark
+      () => ({ ok: true, json: async () => jwks }), () => ({ ok: true, body: {}, json: async () => jwks }),
+    ]) assert.equal((await fetchedWith(async () => answer(), signal, jwt)).issuer, GCP_ISSUER);
+    // No JSON at all, and a set with half a letter behind it.
+    for (const all of [enc("no"), [...bytes, 0xc3]]) await assert.rejects(fetchedWith(async () => inParts(all), signal, jwt), SyntaxError);
+  }
+});
+
+test("key set: a fetch of the caller's is enough where there is no global Response and no Blob", async (t) => {
+  const kp = await genKeypair();
+  const [jwt, jwks] = [await makeJwt(kp, await goodClaims()), { keys: [await publicJwk(kp)] }];
+  const answer = () => ({
+    ok: true, json: async () => jwks,
+    body: new ReadableStream({ start(controller) { controller.enqueue(enc(JSON.stringify(jwks))); controller.close(); } }),
+  });
+  for (const name of ["Response", "Blob"]) {
+    const own = Object.getOwnPropertyDescriptor(globalThis, name);
+    if (own) t.after(() => Object.defineProperty(globalThis, name, own)); // `node --no-experimental-fetch` has no Response
+    delete globalThis[name];
+  }
+  for (const signal of [null, new AbortController().signal]) {
+    assert.equal((await fetchedWith(async () => answer(), signal, jwt)).issuer, GCP_ISSUER);
+  }
+});
+
 test("Boundary audit: RSA JWK fields must be strings", async () => {
   const kp = await genKeypair();
   const jwk = await publicJwk(kp);

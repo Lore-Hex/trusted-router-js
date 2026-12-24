@@ -18,6 +18,18 @@ It checks signatures for both result suites. Opening details requires
 X25519. A signed refusal reports what one holder did. It cannot establish
 that the batch was never accepted.
 
+## The copy of the whole directory
+
+`test/fixtures/sealed-batches/` is an exact copy of that directory, for the tests of
+`client.batches`. `test/fixtures/sealed-batches.source.json` names its commit, which can
+be a later one than the pin above, and the SHA-256 of each file. The tests run every case
+that applies to this library, and fail for a file that differs from its digest or holds
+a set that no test names. To refresh the copy, take the files of a reviewed commit, set
+the commit and the digests, and give each new set a test.
+
+`test/fixtures/signed-release/` holds a public document of the gateway with its Sigstore
+bundle. Its `source.json` says where both come from.
+
 ## Checking for changes
 
 A comparison to a pinned revision cannot detect changes made after it. In a

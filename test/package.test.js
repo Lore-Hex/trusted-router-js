@@ -25,6 +25,9 @@ test("package manifest is configured for a public Apache-2.0 npm release", async
   assert.equal(pkg.version, "0.11.1");
   assert.equal(pkg.license, "Apache-2.0");
   assert.equal(Object.hasOwn(pkg, "dependencies"), false);
+  // What the check of the sealing key needs is installed by whoever seals.
+  assert.deepEqual(Object.keys(pkg.peerDependencies), ["@sigstore/bundle", "@sigstore/tuf", "@sigstore/verify"]);
+  for (const name of Object.keys(pkg.peerDependencies)) assert.deepEqual(pkg.peerDependenciesMeta[name], { optional: true });
   assert.deepEqual(pkg.bin, { trustedrouter: "./dist/cli.js" });
   assert.deepEqual(pkg.files, ["dist", "src", "README.md", "LICENSE"]);
   assert.deepEqual(Object.keys(pkg.exports).sort(), [
@@ -192,6 +195,14 @@ test("packed consumer resolves declarations to shipped source and tree-shakes VE
     await writeFile(path.join(tempDir, "bin-smoke.js"), 'import "./node_modules/@lore-hex/trusted-router/dist/cli.js";\n');
     const cliBundle = await build({ entryPoints: [path.join(tempDir, "bin-smoke.js")], bundle: true, platform: "node", format: "esm", write: false });
     assert.match(cliBundle.outputFiles[0].text, /process\.exitCode = exitCode/);
+    // In a browser the client works, and a sealed call says what it needs.
+    await writeFile(path.join(tempDir, "sealed.js"), `import { TrustedRouter } from "@lore-hex/trusted-router";
+export const outcome = new TrustedRouter({ telemetry: false }).batches.open("orders.sealed.json").catch(String);
+`);
+    const sealed = await build({ entryPoints: [path.join(tempDir, "sealed.js")], bundle: true, platform: "browser", format: "esm", write: false });
+    assert.doesNotMatch(sealed.outputFiles[0].text, /(?:from|import|import\(|require\()\s*"node:/);
+    const { outcome } = await import(`data:text/javascript;base64,${Buffer.from(sealed.outputFiles[0].contents).toString("base64")}`);
+    assert.equal(await outcome, "Error: Sealed batches need Node: a job file needs a file system.");
     // Negative control: the metadata is load-bearing, not a vacuous bundle check.
     const manifestPath = path.join(installed, "package.json");
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));

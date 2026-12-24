@@ -14,6 +14,7 @@
  * creates lazily on the first inference call and flushes in `close()`.
  */
 
+import { Batches } from "./batches.js";
 import { requireRecord, responseObject, responseTokens, userInfo, keyExchange, chatChunk } from "./internal/wire.js";
 import { TelemetryReporter, sdkIdentity } from "./internal/beacon.js";
 import {
@@ -107,6 +108,8 @@ export class TrustedRouter {
   declare telemetryEnabled: boolean;
   declare gatewayPolicy?: import("./attestation.js").AttestationPolicy;
   declare telemetrySampleRate: number;
+  /** Batches of requests, sealed on your machine unless you ask for an unsealed one. */
+  declare readonly batches: Batches;
   declare private _telemetrySink: ClientTelemetrySink | null;
   declare private _ownsTelemetryReporter: boolean;
 
@@ -179,6 +182,7 @@ export class TrustedRouter {
     this.telemetrySampleRate = telemetrySampleRate;
     this._telemetrySink = _telemetrySink ?? null;
     this._ownsTelemetryReporter = false;
+    this.batches = new Batches(this);
   }
 
   /**

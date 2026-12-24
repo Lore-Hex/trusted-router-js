@@ -6,6 +6,10 @@ import {
   TrustedRouter,
   collectCompletion,
   createOAuthPkcePair,
+  SealedBatchError,
+  SealedCreateError,
+  SealedCreateUncertainError,
+  SealingKeyError,
   verifyReceipt as verifyReceiptFromRoot,
   type TrustedRouterOptions,
   type ChatRequest,
@@ -15,6 +19,13 @@ import {
   type ChatCompletionChunk,
   type OAuthAuthorization,
   type OAuthIdentity,
+  type BatchRequest,
+  type ExternalResultKey,
+  type ReplacedBatch,
+  type SealedBatchJob,
+  type SealedBatchStatus,
+  type SealedBatchSummary,
+  type SealedCreateOutcome,
 } from "@lore-hex/trusted-router";
 import {
   verifyReceipt,
@@ -189,7 +200,7 @@ verifyGatewayAttestation(bytes, {});
 verifyReceiptKeyAttestation(bytes, { policy });
 
 const session: GatewaySession = await verifyGatewaySession({
-  baseUrl: issuer, policy, ca: "PEM certificate", timeoutMs: 5000,
+  baseUrl: issuer, policy, ca: "PEM certificate", timeoutMs: 5000, signal: new AbortController().signal,
 });
 const sessionAttestation: GatewayAttestation = await fetchAttestationAgain(session, { nonceHex: "0123" });
 const exporter: Uint8Array = session.exporter;
@@ -199,6 +210,51 @@ session.socket.destroy();
 verifyGatewaySession({ baseUrl: issuer });
 // @ts-expect-error Session verification requires a base URL.
 verifyGatewaySession({ policy });
+
+const batchRequests: BatchRequest[] = [{ custom_id: "a", body: { messages: [] } }];
+const sealedJob: SealedBatchJob = await client.batches.create({
+  endpoint: "/v1/chat/completions", model: "example/model", requests: batchRequests, jobFile: "orders.sealed.json",
+  timeout: 1000, signal: new AbortController().signal, keepCustomIds: false, replaces: new URL("file:///old.json"),
+});
+const sentAgain: SealedBatchJob = await client.batches.create({ jobFile: "orders.sealed.json" });
+const resultKey: ExternalResultKey = {
+  suite: sentAgain.resultSuite, publicKey: bytes, name: "kept elsewhere", decapsulate: async (enc) => enc,
+};
+const opened: SealedBatchJob = await client.batches.open("orders.sealed.json", { resultKey });
+const jobState: "sealed" | "accepted" | "refused" = await opened.state();
+const batchStatus: SealedBatchStatus = await sealedJob.wait({ timeout: 1000 });
+const batchSummary: SealedBatchSummary | null = batchStatus.summary;
+const verifiedSummary: SealedBatchSummary = await sealedJob.verify(bytes);
+const promptTokens: number = verifiedSummary.usage.promptTokens;
+for await (const result of sealedJob.results()) {
+  const customId: string | null = result.customId;
+  const plaintext: Uint8Array = result.plaintext;
+  // @ts-expect-error A response has no type of its own: it is the endpoint's.
+  result.response.body;
+}
+const replacedBatch: ReplacedBatch | null = batchStatus.replaced;
+await sealedJob.refresh().catch((error: unknown) => {
+  if (error instanceof SealingKeyError) {
+    const step: 1 | 2 | 3 | 4 | 5 | 6 = error.step;
+  } else if (error instanceof SealedCreateUncertainError) {
+    const asCreate: SealedCreateError = error;
+    const outcome: SealedCreateOutcome = asCreate.outcome;
+  } else if (error instanceof SealedBatchError) {
+    const reason: string = error.reason;
+    const replacedToo: ReplacedBatch | null = error.replaced;
+  }
+});
+const unsealedBatch: Record<string, unknown> = await client.batches.createUnsealed({
+  endpoint: "/v1/chat/completions", model: "example/model", requests: batchRequests,
+});
+// @ts-expect-error A new batch needs its requests.
+client.batches.create({ endpoint: "/v1/chat/completions", model: "example/model", jobFile: "orders.sealed.json" });
+// @ts-expect-error A sealed batch is kept in a job file.
+client.batches.create({ endpoint: "/v1/chat/completions", model: "example/model", requests: batchRequests });
+// @ts-expect-error Waiting needs a time.
+sealedJob.wait({});
+// @ts-expect-error A request has its own name.
+client.batches.createUnsealed({ endpoint: "/v1/chat/completions", model: "example/model", requests: [{ body: {} }] });
 
 const pkce = await createOAuthPkcePair();
 const method: "S256" = pkce.codeChallengeMethod;

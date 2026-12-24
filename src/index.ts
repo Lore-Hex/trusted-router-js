@@ -26,6 +26,37 @@
 import type { ProviderPreferences } from "./internal/models.js";
 
 export { TrustedRouter } from "./client.js";
+export type {
+  BatchPool,
+  BatchRequest,
+  Batches,
+  ExternalResultKey,
+  NewSealedBatch,
+  SealedBatchCallOptions,
+  SealedBatchJob,
+  SealedBatchResult,
+  SealedBatchState,
+  SealedBatchStatus,
+  SealedBatchSummary,
+  SealedBatchUsage,
+  StoredSealedBatch,
+  UnsealedBatch,
+} from "./batches.js";
+export {
+  SealedBatchError,
+  SealedBatchesNotTakenError,
+  SealedBatchReadError,
+  SealedCheckError,
+  SealedCreateError,
+  SealedCreateRefusedError,
+  SealedCreateUncertainError,
+  SealedCryptoUnavailableError,
+  SealedFormatError,
+  SealedJobFileError,
+  SealedRequestRejectedError,
+  SealingKeyError,
+} from "./internal/sealed-errors.js";
+export type { ReplacedBatch, SealedCreateOutcome, SealedReadOutcome } from "./internal/sealed-errors.js";
 export {
   AuthenticationError,
   BadRequestError,
