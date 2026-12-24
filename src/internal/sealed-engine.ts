@@ -121,7 +121,6 @@ async function pausedWithin({ signal }: SealedCall, deadline: number, ms: number
 }
 
 async function ask(call: SealedCall, request: SealedRequest): Promise<Reply> {
-  call.signal?.throwIfAborted();
   const reply = await call.send(request);
   if (!("status" in reply)) return reply;
   const { status, retryAfter, chunks } = reply;
@@ -360,6 +359,7 @@ export async function create(call: SealedCall, place: JobPlace, batch: NewBatch)
   const replaced = replaces === null ? null : replacesRecord(replaces);
   await machine.checker.ready();
   const resultKey = resultKeyRecord(call.resultKey);
+  call.signal?.throwIfAborted(); // the requests may come from something that can be read only once
   const { plaintexts, customIds } = serializeRequests(batch.requests);
   const count = plaintexts.length;
   const sealId = crypto.randomBytes(16);

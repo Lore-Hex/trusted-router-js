@@ -127,8 +127,9 @@ export interface SealedBatchCallOptions {
   timeout?: number;
   /**
    * Ends the call, whatever it waits for: the promise is rejected with the
-   * signal's reason. What a request under way, or your own result key, gives
-   * after that is dropped. The job file stays as it is.
+   * signal's reason, and the library sends nothing after that. What a request
+   * under way, or your own result key, gives then is dropped. A batch whose
+   * create had gone out may exist, and files that are written stay as they are.
    */
   signal?: AbortSignal;
 }
@@ -314,6 +315,9 @@ async function send(client: TrustedRouter, request: SealedRequest, signal: Abort
   if (username || password) return { failure: "a URL with user information" };
   if (!anonymous) requirePolicy(client, { model });
   const init: RequestInit = { ...requestInit(client, request), ...(signal ? { signal } : {}) };
+  // After an abort nothing goes out, whether or not the fetch listens to the
+  // signal. Building the headers can run code of the caller's, so it comes first.
+  signal?.throwIfAborted();
   try {
     // A fetch of the caller's need not listen to the signal, nor the stream that it gives.
     const sent = anonymous ? client.fetch(url, init) : exchange(client, url, init);
@@ -340,6 +344,7 @@ function callOf(client: TrustedRouter, { timeout, signal }: SealedBatchCallOptio
   const allowed = timeout ?? usual;
   if (typeof allowed !== "number" || !(allowed >= 0)) throw new TypeError("timeout must be a number of milliseconds");
   const stop = signal ?? null;
+  stop?.throwIfAborted();
   return {
     apiKey: client.apiKey, apiKeyNow: () => client.apiKey, send: (request) => send(client, request, stop),
     signal: stop, timeout: allowed, resultKey: resultKey ?? null,
@@ -456,6 +461,7 @@ export class Batches {
     const { endpoint, model, requests, pool, keepCustomIds, replaces, resultKey } = options;
     const call = callOf(this.#client, options, createTimeout, resultKey);
     const engine = await sealedEngine();
+    call.signal?.throwIfAborted();
     let place;
     let created;
     if (endpoint != null && model != null && requests != null) {

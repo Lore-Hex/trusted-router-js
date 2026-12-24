@@ -657,11 +657,12 @@ What each call checks before it returns anything:
 A create whose outcome is not known (no answer, one that cannot be read or does not
 verify, a `429`, a `5xx`) is sent again, the same bytes, while another attempt fits
 in `timeout` milliseconds: 300,000 for a create and 60,000 for a read unless you
-say otherwise. The first attempt is always made, and one under way is not cut
-short; `signal` ends a call at once, whatever it waits for. The library never seals
-the same requests a second time by itself. If the outcome stays unknown,
-`SealedCreateUncertainError` says that **the batch may exist**, and both files stay.
-Then
+say otherwise. The first attempt is always made, and one under way is not cut short.
+The library never seals the same requests a second time by itself. If the outcome
+stays unknown, `SealedCreateUncertainError` says that **the batch may exist**, and
+both files stay. `signal` ends a call at once, whatever it waits for, with its own
+reason, and the library sends nothing after that. A create that had gone out by then
+may exist too, and its files stay. Then
 
 - `create({ jobFile })` alone sends the stored body again,
 - `refresh()` of the opened job looks for the batch, or

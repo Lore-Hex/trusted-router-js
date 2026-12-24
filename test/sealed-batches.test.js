@@ -714,6 +714,66 @@ test("a call that is given up ends with the signal's reason, and the files stay"
   }
 });
 
+/** Three requests that can be taken once, and how many of them were. */
+function oneUse() {
+  const made = { taken: 0 };
+  made.requests = (function* () { for (const order of orders) { made.taken++; yield order; } })();
+  return made;
+}
+
+test("a call whose signal has fired gets its reason before anything of its own is used", async (t) => {
+  const { gateway, dir, file, create, client } = world(t);
+  const reason = { unit: "no Error" };
+  const signal = AbortSignal.abort(reason);
+  const isReason = (error) => error === reason;
+  const once = oneUse();
+  await assert.rejects(create({ requests: once.requests, signal }), isReason);
+  assert.deepEqual([once.taken, readdirSync(dir), gateway.asked], [0, [], []]);
+  const job = await create({ requests: once.requests }); // which can still be sealed
+  assert.equal(once.taken, 3);
+  for (const call of [() => create({ signal }), () => client.batches.create({ jobFile: file(), signal })]) {
+    await assert.rejects(call, isReason); // the name is taken, by a job that is accepted
+  }
+  rmSync(file());
+  for (const call of [
+    () => job.refresh({ signal }), () => job.wait({ timeout: 0, signal }), () => job.results({ signal }).next(),
+  ]) await assert.rejects(call, isReason);
+  assert.equal(gateway.asked.length, 2);
+});
+
+test("an abort right after the call counts before the files at the name do", async (t) => {
+  const { gateway, file, create, client } = world(t);
+  await create();
+  for (const call of [(signal) => create({ signal }), (signal) => client.batches.create({ jobFile: file(), signal })]) {
+    const stop = new AbortController();
+    const reason = new Error("unit: enough");
+    const made = call(stop.signal);
+    stop.abort(reason);
+    await assert.rejects(made, (error) => error === reason);
+  }
+  assert.equal(gateway.asked.length, 2);
+});
+
+test("an abort while the check's packages are looked for leaves the requests untouched", async (t) => {
+  const { gateway, dir, create } = world(t);
+  const stop = new AbortController();
+  const reason = new Error("unit: enough");
+  const { machine } = await import("../dist/internal/sealed-engine.js");
+  machine.checker = { ...machine.checker, ready: async () => { stop.abort(reason); } };
+  const once = oneUse();
+  await assert.rejects(create({ requests: once.requests, signal: stop.signal }), (error) => error === reason);
+  assert.deepEqual([once.taken, readdirSync(dir), gateway.asked], [0, [], []]);
+});
+
+test("an abort while the headers are built sends nothing", async (t) => {
+  const stop = new AbortController();
+  const reason = new Error("unit: enough");
+  const headers = { get "x-unit"() { stop.abort(reason); return "1"; } };
+  const { gateway, create, stored, body } = world(t, { headers });
+  await assert.rejects(create({ signal: stop.signal }), (error) => error === reason);
+  assert.deepEqual([gateway.asked, stored().state, existsSync(body())], [[keyPath], "sealed", true]);
+});
+
 for (const [name, at, status] of [["the sealing key", "keyAnswers", 200], ["a create", "createAnswers", 202]]) {
   test(`an abort ends the wait for an answer to ${name}, though the fetch does not listen to it`, async (t) => {
     const { gateway, create } = world(t);

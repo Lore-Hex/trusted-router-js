@@ -432,6 +432,7 @@ group(engine, "sealed-batches", [
   ["a job not taken, accepted meanwhile", "a job accepted meanwhile by another process is not moved back", 'if (current.state === "accepted") return current; // another sending', "// another sending"],
   ["the hint of a gateway that is busy", "Retry-After on a 409 moves nothing", "status !== null && isBusy(status) ? retryAfterOf(reply) : null", "retryAfterOf(reply)"],
   ["evidence that says it is sealed", "after a signed refusal, a read that does not say that it is sealed", 'memberOf(document, "sealed") !== true'],
+  ["an abort before the requests are taken", "an abort while the check's packages are looked for", "  call.signal?.throwIfAborted(); // the requests may come from something that can be read only once\n", ""],
   ["the key of a create's requests", "a create goes with the key that it was checked with", "...(call.apiKey === null ? {} : { apiKey: call.apiKey }),\n  };\n  let pause", "};\n  let pause"],
 ]);
 group(engine, "sealed-batch-reads", [
@@ -472,6 +473,9 @@ group(facade, "sealed-batches", [
   ["an answer that comes after an abort", "an abort ends the wait for an answer to a create", ", ({ body }) => { letGo(body); })", ")"],
   ["a stream that does not listen to an abort", "an abort ends the reading of an answer to a create", "await unlessAborted(reader.read(), signal)", "await reader.read()"],
   ["a stream that does not end", "a stream that does not end when it is cancelled holds nothing up", "    letGo(reader);\n", "    await reader.cancel();\n"],
+  ["an abort before a call", "a call whose signal has fired gets its reason", "  stop?.throwIfAborted();\n", ""],
+  ["an abort while the engine is loaded", "an abort right after the call counts before", "    call.signal?.throwIfAborted();\n    let place;", "    let place;"],
+  ["an abort before a request goes out", "an abort while the headers are built sends nothing", "  signal?.throwIfAborted();\n  try {", "  try {"],
   ["a time that is no number", "what does not go together is refused by name", 'typeof allowed !== "number" || !(allowed >= 0)'],
   ["a new batch's members", "what does not go together is refused by name", "endpoint != null || model != null || requests != null"],
   ["members without a new batch", "what does not go together is refused by name", "extra.length > 0"],
