@@ -20,6 +20,15 @@ test("an unsealed batch has no seal and writes no file", async (t) => {
   assert.equal(first.headers.get("x-trustedrouter-workspace"), "unit-workspace");
   assert.equal(first.headers.get("idempotency-key"), null);
   assert.deepEqual(readdirSync(dir), []);
+  // Whatever is given as the terms goes to the gateway, which refuses what is none.
+  for (const given of ["", false, 0, {}]) {
+    gateway.createAnswers.push(() => reply(200, { id, sealed: false }));
+    await client.batches.createUnsealed({ ...wire, requests: orders, pool: given });
+    assert.deepEqual(JSON.parse(gateway.seen.at(-1).body), { ...wire, pool: given, requests: orders });
+  }
+  gateway.createAnswers.push(() => reply(200, { id, sealed: false }));
+  await client.batches.createUnsealed({ ...wire, requests: orders, pool: null });
+  assert.deepEqual(JSON.parse(gateway.seen.at(-1).body), { ...wire, requests: orders });
 });
 
 test("an unsealed create is not sent again when it may have been taken", async (t) => {

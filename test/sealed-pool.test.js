@@ -196,7 +196,7 @@ test("another job's receipt does not verify for a Pool job that runs", async (t)
 const order = { model: "professional", pool: { max_price: "85%", finish_within: "4h", on_deadline: "cancel" } };
 
 for (const [kind, more, days] of [["a managed batch", {}, 28], ["a Pool order", order, 25]]) {
-  test(`${kind} can be read for ${days} days, and an error after that says so`, async (t) => {
+  test(`an answer that the time for reading ${kind} is over is told as the end of ${days} days`, async (t) => {
     const { gateway, create, file } = world(t);
     const over = () => refuse(410, "batch_expired");
     const said = new RegExp(`^[^0-9]*The ${days}-day read window from endedAt has closed\\.[^0-9]*$`);
@@ -223,7 +223,8 @@ const uncertain = (reason) => refusal("SealedCreateUncertainError", reason, { ou
 
 /** What an order may have as its model and as each of its terms, by the name that an error gives. */
 const rules = {
-  model: 'A Pool order takes a grade as its model: "advanced", "professional" or "efficient".',
+  model: 'A Pool order takes a grade as its model: "advanced", "professional" or "efficient", with or without '
+    + '"trustedrouter/" in front.',
   "pool.max_price": 'A Pool order takes as max_price a percentage in quotes from "0.01%" to "10000%", with at most two '
     + 'decimal places ("85%", say).',
   "pool.finish_within": "A sealed Pool order takes a finish_within from 60 seconds to three days, as a whole number with "
@@ -272,6 +273,12 @@ for (const [name, given, reason] of [
   ["a number for its max_price", { ...pool, max_price: 85 }, "invalid_value"],
   ["no max_price", { finish_within: "4h", on_deadline: "cancel" }, "invalid_fields"],
   ["an unknown term", { ...pool, price: "85%" }, "invalid_fields"],
+  // None of these may become a batch without a Pool order.
+  ["no terms", {}, "invalid_fields"],
+  ["an empty text in place of the terms", "", "invalid_fields"],
+  ["a price in place of the terms", "85%", "invalid_fields"],
+  ["false in place of the terms", false, "invalid_fields"],
+  ["zero in place of the terms", 0, "invalid_fields"],
 ]) {
   test(`a pool with ${name} is refused before anything is sealed or sent`, async (t) => {
     const { gateway, create, dir } = world(t);
@@ -513,7 +520,8 @@ test("the README's Pool order runs as it stands", async (t) => {
   writeFileSync(script, `export default async function (client, console) {\n${example}}\n`);
   const { default: run } = await import(pathToFileURL(script));
   const taken = () => gateway.jobs.values().next().value;
-  // As late as such an order can still run: 25 hours after its 4 hours.
+  // The client's clock goes on by the longest time that such an order can run: the
+  // example has to wait that long. The stand-in's summary keeps times of its own.
   gateway.readAnswers.push(() => {
     time.now += 29 * hour;
     return reply(200, gateway.running(taken()));

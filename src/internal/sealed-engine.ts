@@ -82,7 +82,8 @@ const namedStatuses: readonly unknown[] = [
 // `error.param`, and what may be there. An answer can also name `pool`, the whole
 // block, which has no rule here. No other name goes into an error.
 const poolTakes: ReadonlyMap<string, string> = new Map([
-  ["model", 'A Pool order takes a grade as its model: "advanced", "professional" or "efficient".'],
+  ["model", 'A Pool order takes a grade as its model: "advanced", "professional" or "efficient", with or without '
+    + '"trustedrouter/" in front.'],
   ["pool.max_price", 'A Pool order takes as max_price a percentage in quotes from "0.01%" to "10000%", with at most two '
     + 'decimal places ("85%", say).'],
   ["pool.finish_within", "A sealed Pool order takes a finish_within from 60 seconds to three days, as a whole number with "

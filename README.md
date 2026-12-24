@@ -802,8 +802,9 @@ For now the gateway takes these terms. The library sends them as you give them:
   closed can still run and be charged.
 - `min_privacy` is `"confidential"`, or left out.
 
-A `pool` without a valid form (no `max_price`, an unknown term or an empty value, say)
-ends `create` with `SealedFormatError` before anything is sealed or sent. A term that
+A `pool` without a valid form (no `max_price`, an unknown term, an empty value or no
+object at all, say) ends `create` with `SealedFormatError` before anything is sealed or
+sent. (`null` is the same as no `pool`: the batch is then no Pool order.) A term that
 the gateway does not take ends it with `SealedCreateError`, whose `param` names it
 (`pool.on_deadline`, say). The terms are part of what was sealed: to change one, create
 a new batch with a new job file.

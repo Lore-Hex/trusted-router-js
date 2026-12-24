@@ -480,8 +480,9 @@ export class Batches {
    * from 60 seconds to three days, and not `"instant"`. Its `on_deadline` has to be
    * given, as `"cancel"`: left out, it means `"spot"`, which a sealed order cannot
    * have. Its `min_privacy` is `"confidential"`, or left out. The terms are sent as
-   * you give them. A `pool` without a valid form ends the call with
-   * `SealedFormatError` before anything is sealed or sent, and a term that the
+   * you give them. A `pool` without a valid form, or one that is no object, ends the
+   * call with `SealedFormatError` before anything is sealed or sent (`null` is the
+   * same as none: the batch is then no Pool order), and a term that the
    * gateway does not take ends it with `SealedCreateError`, whose `param` names it.
    * The create does not check the credit for the order. If the gateway records a
    * refusal for too little credit, the job ends as `failed`. If it first records that
@@ -515,7 +516,7 @@ export class Batches {
       const [made, old] = engine.newPlaces(jobFile, replaced);
       place = made;
       created = await engine.create(call, place, {
-        endpoint, model, requests, pool: pool ? { ...pool } : null, keepCustomIds: keepCustomIds ?? true, replaces: old,
+        endpoint, model, requests, pool: pool == null ? null : { ...pool }, keepCustomIds: keepCustomIds ?? true, replaces: old,
       });
     } else if (endpoint != null || model != null || requests != null) {
       throw new TypeError("a new sealed batch needs endpoint, model and requests; to send a stored body again, pass "
@@ -542,7 +543,7 @@ export class Batches {
 
   /** Make an unsealed batch: no job file and no seal. Gives the batch object. */
   createUnsealed({ endpoint, model, requests, pool }: UnsealedBatch): Promise<Record<string, unknown>> {
-    const body = { endpoint, model, ...(pool ? { pool } : {}), requests: [...requests] };
+    const body = { endpoint, model, ...(pool == null ? {} : { pool }), requests: [...requests] };
     return this.#json("POST", unsealedPath, body);
   }
 

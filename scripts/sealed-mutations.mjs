@@ -507,8 +507,8 @@ const sentBefore = (sender) => `a Pool order that ${sender} may have sent before
 const meanwhile = (what) => `a Pool order that another call made meanwhile is not denied: it recorded ${what}`;
 const switchedOff = 'code === "sealed_pool_unavailable" && param === "pool"';
 group(engine, "sealed-pool", [
-  ["how long a Pool order can be read", "a Pool order can be read for 25 days", "isPoolBatch(batchId) ? 25 : 28", "28"],
-  ["how long a managed batch can be read", "a managed batch can be read for 28 days", "isPoolBatch(batchId) ? 25 : 28", "25"],
+  ["how long a Pool order can be read", "an answer that the time for reading a Pool order is over is told as the end of 25 days", "isPoolBatch(batchId) ? 25 : 28", "28"],
+  ["how long a managed batch can be read", "an answer that the time for reading a managed batch is over is told as the end of 28 days", "isPoolBatch(batchId) ? 25 : 28", "25"],
   ["the header of a read", gatewayJob, '"TR-Sealed-Header": view.header.toString("base64"), ', ""],
   ["the encapsulation of a read", gatewayJob, ', "TR-Sealed-Enc": view.enc.toString("base64")', ""],
   ["the batch of a read", gatewayJob, "path: `${batchesPath}/${view.batchId}`", "path: batchesPath"],
@@ -552,6 +552,9 @@ group("internal/sealed-create.ts", "sealed-pool", [
 ]);
 
 const facade = "batches.ts";
+group(facade, "sealed-pool", [
+  ["a pool that is no object", "a pool with an empty text in place of the terms is refused before anything is sealed or sent", "pool == null ? null : { ...pool }", "pool ? { ...pool } : null"],
+]);
 group(facade, "sealed-batches", [
   ["a bare key fetch", "the sealing key is fetched without anything of the client's", "  if (anonymous) {\n    // Like", "  if (false) {\n    // Like"],
   ["a redirect", "no redirect is followed", 'method, redirect: "manual"', "method"],
