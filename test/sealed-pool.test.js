@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { inspect } from "node:util";
+import { runInNewContext } from "node:vm";
 import { parseHeader, POOL_FIELDS } from "../dist/internal/sealed-formats.js";
 import { decapsulateX25519, generateX25519, x25519Public } from "../dist/internal/sealed-hpke.js";
 import { bodyFileName, jobFileBytes } from "../dist/internal/sealed-job.js";
@@ -273,12 +274,7 @@ for (const [name, given, reason] of [
   ["a number for its max_price", { ...pool, max_price: 85 }, "invalid_value"],
   ["no max_price", { finish_within: "4h", on_deadline: "cancel" }, "invalid_fields"],
   ["an unknown term", { ...pool, price: "85%" }, "invalid_fields"],
-  // None of these may become a batch without a Pool order.
   ["no terms", {}, "invalid_fields"],
-  ["an empty text in place of the terms", "", "invalid_fields"],
-  ["a price in place of the terms", "85%", "invalid_fields"],
-  ["false in place of the terms", false, "invalid_fields"],
-  ["zero in place of the terms", 0, "invalid_fields"],
 ]) {
   test(`a pool with ${name} is refused before anything is sealed or sent`, async (t) => {
     const { gateway, create, dir } = world(t);
@@ -286,6 +282,35 @@ for (const [name, given, reason] of [
     assert.deepEqual([gateway.asked, readdirSync(dir)], [[], []]);
   });
 }
+
+test("a pool that is no plain object is refused, sealed or not, and nothing is sent or written", async (t) => {
+  // In none of these may a term be lost, or the whole order, without a word.
+  const { client, gateway, create, dir } = world(t);
+  class Terms {
+    max_price = "85%";
+    finish_within = "4h";
+    get on_deadline() { return "cancel"; }
+  }
+  for (const given of ["", "85%", false, true, 0, NaN, 0n, Symbol("terms"), () => pool, Object.assign(() => {}, pool),
+    [pool], Object.assign([], pool), new Terms(), Object.create(pool), new Map(Object.entries(pool))]) {
+    await assert.rejects(create({ ...order, pool: given }), /^TypeError: pool has to be a plain object/);
+    await assert.rejects(client.batches.createUnsealed({ endpoint: "/v1/chat/completions", model: "professional", pool: given,
+      requests: [] }), /^TypeError: pool has to be a plain object/);
+  }
+  assert.deepEqual([gateway.asked, gateway.seen, readdirSync(dir)], [[], [], []]);
+});
+
+test("the terms are those of the call, from any plain object", async (t) => {
+  const { gateway, create, file } = world(t);
+  for (const given of [{ ...pool }, Object.assign(Object.create(null), pool), runInNewContext("({ ...pool })", { pool })]) {
+    const sent = create({ ...order, pool: given, jobFile: file(`${posts(gateway).length}.json`) });
+    given.max_price = "99%";
+    await sent;
+    assert.deepEqual(JSON.parse(posts(gateway).at(-1)).pool, pool);
+  }
+  await create({ ...order, model: "unit/model", pool: null, jobFile: file("none.json") });
+  assert.equal(Object.hasOwn(JSON.parse(posts(gateway).at(-1)), "pool"), false);
+});
 
 test("an error names only what the caller gave, and has rules for Pool orders alone", async (t) => {
   const { gateway, create, file } = world(t);

@@ -275,6 +275,20 @@ function folderNow(): CalledPath["from"] {
   }
 }
 
+/**
+ * The caller's own copy of the terms, or null for none. Only a plain object is
+ * taken, as `JSON.parse` gives it: a copy would lose a term that a class or a
+ * prototype holds, and what is no object at all would be left out without a word.
+ */
+function termsOf(pool: BatchPool | null | undefined): Record<string, unknown> | null {
+  if (pool == null) return null;
+  const prototype: unknown = typeof pool === "object" ? Object.getPrototypeOf(pool) : undefined;
+  if (prototype !== null && !(isRecord(prototype) && Object.getPrototypeOf(prototype) === null)) {
+    throw new TypeError("pool has to be a plain object with the terms of a Pool order");
+  }
+  return { ...pool };
+}
+
 const createTimeout = 300_000;
 const readTimeout = 60_000;
 const unsealedPath = "/api/beta/batches";
@@ -480,9 +494,9 @@ export class Batches {
    * from 60 seconds to three days, and not `"instant"`. Its `on_deadline` has to be
    * given, as `"cancel"`: left out, it means `"spot"`, which a sealed order cannot
    * have. Its `min_privacy` is `"confidential"`, or left out. The terms are sent as
-   * you give them. A `pool` without a valid form, or one that is no object, ends the
-   * call with `SealedFormatError` before anything is sealed or sent (`null` is the
-   * same as none: the batch is then no Pool order), and a term that the
+   * you give them. A `pool` that is no plain object ends the call with a `TypeError`,
+   * and one without a valid form with `SealedFormatError`, both before anything is
+   * sealed or sent (`null` is the same as none). A term that the
    * gateway does not take ends it with `SealedCreateError`, whose `param` names it.
    * The create does not check the credit for the order. If the gateway records a
    * refusal for too little credit, the job ends as `failed`. If it first records that
@@ -507,6 +521,7 @@ export class Batches {
     const { endpoint, model, requests, pool, keepCustomIds, replaces, resultKey } = options;
     const jobFile = calledPath(options.jobFile);
     const replaced = replaces == null ? null : calledPath(replaces);
+    const terms = termsOf(pool);
     const call = callOf(this.#client, options, createTimeout, resultKey);
     const engine = await sealedEngine();
     call.signal?.throwIfAborted();
@@ -516,7 +531,7 @@ export class Batches {
       const [made, old] = engine.newPlaces(jobFile, replaced);
       place = made;
       created = await engine.create(call, place, {
-        endpoint, model, requests, pool: pool == null ? null : { ...pool }, keepCustomIds: keepCustomIds ?? true, replaces: old,
+        endpoint, model, requests, pool: terms, keepCustomIds: keepCustomIds ?? true, replaces: old,
       });
     } else if (endpoint != null || model != null || requests != null) {
       throw new TypeError("a new sealed batch needs endpoint, model and requests; to send a stored body again, pass "
@@ -542,8 +557,9 @@ export class Batches {
   }
 
   /** Make an unsealed batch: no job file and no seal. Gives the batch object. */
-  createUnsealed({ endpoint, model, requests, pool }: UnsealedBatch): Promise<Record<string, unknown>> {
-    const body = { endpoint, model, ...(pool == null ? {} : { pool }), requests: [...requests] };
+  async createUnsealed({ endpoint, model, requests, pool }: UnsealedBatch): Promise<Record<string, unknown>> {
+    const terms = termsOf(pool);
+    const body = { endpoint, model, ...(terms && { pool: terms }), requests: [...requests] };
     return this.#json("POST", unsealedPath, body);
   }
 

@@ -552,8 +552,15 @@ group("internal/sealed-create.ts", "sealed-pool", [
 ]);
 
 const facade = "batches.ts";
+const plainPool = "a pool that is no plain object is refused, sealed or not, and nothing is sent or written";
+const callsPool = "the terms are those of the call, from any plain object";
 group(facade, "sealed-pool", [
-  ["a pool that is no object", "a pool with an empty text in place of the terms is refused before anything is sealed or sent", "pool == null ? null : { ...pool }", "pool ? { ...pool } : null"],
+  ["a pool that is no plain object", plainPool, "prototype !== null && !(isRecord(prototype) && Object.getPrototypeOf(prototype) === null)"],
+  ["a pool that is left out", plainPool, "if (pool == null) return null;", "if (!pool) return null;"],
+  ["a pool that a class holds", plainPool, "isRecord(prototype) && Object.getPrototypeOf(prototype) === null", "isRecord(prototype)"],
+  ["a pool of another realm", callsPool, "Object.getPrototypeOf(prototype) === null", "prototype === Object.prototype"],
+  ["a pool without a prototype", callsPool, "prototype !== null && ", ""],
+  ["the call's own copy of the terms", callsPool, "return { ...pool };", "return pool;"],
 ]);
 group(facade, "sealed-batches", [
   ["a bare key fetch", "the sealing key is fetched without anything of the client's", "  if (anonymous) {\n    // Like", "  if (false) {\n    // Like"],
