@@ -30,10 +30,13 @@ export type TrustFetch = (url: string, limit: number, signal?: AbortSignal) => P
  * certificates are checked against the authorities that ship with Node, no
  * proxy is used, no redirect is followed, no credential and no cookie is sent.
  * It has 10 seconds in all, from the name lookup to the end of the body, on a
- * connection of its own. Whatever goes wrong is null, with nothing of the answer.
+ * connection of its own. A process that was held up can see the end of the body
+ * before its timer, so the time is looked at there too. Whatever goes wrong is
+ * null, with nothing of the answer.
  */
 export function trustFetchWith(overrides: RequestOptions = {}): TrustFetch {
   return (url, limit, signal) => new Promise((resolve) => {
+    const begun = performance.now();
     const agent = new https.Agent({ keepAlive: false });
     const request = https.request(url, {
       agent, ca: [...tls.rootCertificates], rejectUnauthorized: true,
@@ -64,7 +67,9 @@ export function trustFetchWith(overrides: RequestOptions = {}): TrustFetch {
         else chunks.push(chunk);
       });
       // A body that is cut short ends in an error, never here.
-      response.on("end", () => { finish(size <= limit ? Buffer.concat(chunks) : null); });
+      response.on("end", () => {
+        finish(size <= limit && performance.now() - begun <= fetchMs ? Buffer.concat(chunks) : null);
+      });
       response.on("error", stop);
       response.on("close", stop);
     });

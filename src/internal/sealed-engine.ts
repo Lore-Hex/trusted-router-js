@@ -18,7 +18,7 @@ import {
   SealedCreateUncertainError, SealedFormatError, SealedJobFileError, SealedRequestRejectedError, SealingKeyError,
   type ReplacedBatch,
 } from "./sealed-errors.js";
-import { decideThen, MAX_ENVELOPE_BYTES, type CheckedSealingKey, type SealingKeyChecker } from "./sealed-evidence.js";
+import { decideThen, MAX_ENVELOPE_BYTES, refuse, type CheckedSealingKey, type SealingKeyChecker } from "./sealed-evidence.js";
 import {
   checkText, encodeHeader, errorCode, finishedRead, MAX_CREATE_REPLY_BYTES, MAX_ENDPOINT_BYTES, MAX_MODEL_BYTES,
   MAX_REFUSAL_ANSWER_BYTES, MAX_REJECTED_ANSWER_BYTES, memberOf, parseSealedCreate, poolAsSent, readApiAnswer,
@@ -103,6 +103,8 @@ function unlessRefused<T>(read: () => T): T | null {
 // --- the time of a call --------------------------------------------------------------
 
 const retryAfterOf = (reply: Reply): number | null => answered(reply) ? reply.retryAfter : null;
+/** The gateway cannot answer now. Another answer to a create may say when to ask again, and it does not count. */
+const isBusy = (status: number): boolean => status === 429 || status >= 500;
 
 /** The server's hint is a floor under the client's own pause. It never takes the pause away. */
 const pauseFor = (retryAfter: number | null, pause: number): number => Math.max(pause, (retryAfter ?? 0) * second);
@@ -290,6 +292,7 @@ function ownerOf({ apiKey }: SealedCall): string {
 /** `GET /sealing-key` and the check of the answer. */
 async function checkedKey(call: SealedCall): Promise<CheckedSealingKey> {
   const reply = await ask(call, { method: "GET", path: "/sealing-key", anonymous: true, limit: MAX_ENVELOPE_BYTES });
+  if (!answered(reply) && reply.undecoded) throw refuse(1, "invalid_envelope", "the answer does not decode");
   if (!answered(reply) || reply.status !== 200) {
     const got = answered(reply) ? `status ${reply.status}` : `no answer (${reply.failure})`;
     throw new SealingKeyError(`the sealing key could not be fetched: ${got}; nothing was sealed`,
@@ -560,8 +563,7 @@ function classify(reply: Reply, view: BatchView): Outcome {
   }
   const code = codeOf(reply);
   if (status === 410) return { kind: "gone", reason: code ?? "gone", detail: describe(reply) };
-  const kind = status === 429 || status >= 500 ? "uncertain" : "stopped";
-  return { kind, reason: code ?? String(status), detail: describe(reply) };
+  return { kind: isBusy(status) ? "uncertain" : "stopped", reason: code ?? String(status), detail: describe(reply) };
 }
 
 // --- sending the create --------------------------------------------------------------------------
@@ -632,7 +634,7 @@ async function send(call: SealedCall, place: JobPlace, job: JobFile, body: Buffe
       case "stopped": case "gone":
         throw stopped(outcome, status, file);
       case "uncertain": {
-        const wait = pauseFor(retryAfterOf(reply), pause);
+        const wait = pauseFor(status !== null && isBusy(status) ? retryAfterOf(reply) : null, pause);
         pause = Math.min(pause * 2, longestPause);
         if (!await pausedWithin(call, deadline, wait)) {
           throw new SealedCreateUncertainError(`the outcome of the create is not known: the last answer was `
@@ -887,10 +889,12 @@ async function replacedReport(call: SealedCall, place: JobPlace, replaces: Repla
       return false;
     }
   });
-  if (history.verified) return { ...history.verified, jobFileFound };
-  const report = { batchId, jobFile, accepted: found !== null, jobFileFound, evidence: found?.kind ?? null };
+  const report = history.verified ?? {
+    batchId, jobFile, accepted: found !== null, jobFileFound, evidence: found?.kind ?? null,
+  };
   if (found) history.verified = report;
-  return report;
+  // The caller gets a copy, since the first report that says "accepted" is kept.
+  return { ...report, jobFileFound };
 }
 
 /** `refresh` until the job has ended, by one deadline for the whole call. The first read is always made. */

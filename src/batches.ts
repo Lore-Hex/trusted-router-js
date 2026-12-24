@@ -181,6 +181,8 @@ export interface SealedRequest {
 /** No answer came. `failure` names the kind of failure and quotes nothing of it. */
 export interface NoAnswer {
   failure: string;
+  /** An answer came, whose content coding did not decode. */
+  undecoded?: true;
 }
 
 export interface RawAnswer {
@@ -255,6 +257,13 @@ function failureOf(error: unknown): { code: string | null; name: string } {
   };
 }
 
+// How the codes of Node's decoders start: zlib (gzip and deflate), Brotli and Zstandard.
+const decoderCode = /^(?:Z_|ERR_BROTLI_|ERR__ERROR_|ZSTD_)/;
+
+/** The bytes came, and their content coding did not decode. The network has other codes. */
+const undecoded = (error: unknown): boolean => errorChain(error).filter(isRecord)
+  .some(({ code }) => typeof code === "string" && decoderCode.test(code));
+
 /** Let go of what is left of a body, without waiting for it. */
 function letGo(rest: { cancel(): Promise<void> } | null | undefined): void {
   rest?.cancel().catch(() => {});
@@ -320,7 +329,7 @@ async function send(client: TrustedRouter, request: SealedRequest, signal: Abort
     const { code, name } = failureOf(error);
     // On a verified connection a refusal of the gateway is no failure of the network.
     if (code === null && client.gatewayPolicy && !anonymous) throw error;
-    return { failure: code ?? name };
+    return { failure: code ?? name, ...(undecoded(error) ? { undecoded: true } : {}) };
   }
 }
 

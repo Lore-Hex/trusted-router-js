@@ -1,11 +1,14 @@
 // Sealed batches from the create to its outcome, against a stand-in gateway.
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import fs, {
   existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
+import http from "node:http";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
 import { SUITE_X25519 } from "../dist/internal/sealed-formats.js";
 import { generateX25519, x25519Public } from "../dist/internal/sealed-hpke.js";
 import { signingPair } from "./support/sealed-evidence.js";
@@ -120,6 +123,12 @@ test("an answer 200 that hands the receipt on is an acceptance", async (t) => {
 
 // --- before anything is sent -----------------------------------------------------------
 
+/** An answer whose body fails as the body of Node's own fetch does. */
+const failingBody = (code, status = 200) => new Response(new ReadableStream({
+  start(controller) { controller.enqueue(Buffer.from("{")); },
+  pull(controller) { controller.error(new TypeError("terminated", { cause: Object.assign(new Error("unit"), { code }) })); },
+}), { status });
+
 const nothingMade = async (made, error) => {
   await assert.rejects(made.create(made.options), error);
   assert.deepEqual(readdirSync(made.dir), []);
@@ -130,8 +139,10 @@ for (const [name, reason, answer, text] of [
   ["is answered 503", "sealing_key_unavailable", () => refuse(503, "unit"), /status 503; nothing was sealed$/],
   ["is answered by a redirect", "sealing_key_unavailable", () => new Response(null, { status: 307 }), /status 307;/],
   ["is not answered", "sealing_key_unavailable", lost, /no answer \(ECONNRESET\); nothing was sealed$/],
+  ["ends in the middle", "sealing_key_unavailable", () => failingBody("UND_ERR_SOCKET"), /no answer \(UND_ERR_SOCKET\);/],
   ["is over 1 MiB", "invalid_envelope", () => new Response(Buffer.alloc(1024 * 1024 + 1, 32)), /1048576/],
   ["is not the evidence", "invalid_envelope", () => reply(200, {}), /^/],
+  ["does not decode", "invalid_envelope", () => failingBody("Z_DATA_ERROR"), /the answer does not decode/],
 ]) {
   test(`without a sealing key nothing is sealed or left: the fetch ${name}`, async (t) => {
     const made = world(t);
@@ -140,6 +151,39 @@ for (const [name, reason, answer, text] of [
     assert.deepEqual(made.gateway.asked, [keyPath]);
   });
 }
+
+test("over a real connection, a key answer that does not decode is told from one that is cut off", async (t) => {
+  const made = world(t, { fetchImpl: undefined });
+  const answer = Buffer.from(made.gateway.epoch.answer());
+  const damaged = (packed) => { packed[packed.length >> 1] ^= 0xff; packed[0] ^= 0xff; return packed; };
+  let respond;
+  const server = http.createServer((request, response) => {
+    assert.deepEqual([request.url, request.headers["accept-encoding"]], ["/sealing-key", "identity"]);
+    respond(response);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const client = made.clientOf({ baseUrl: `http://127.0.0.1:${server.address().port}/v1` });
+  const packed = (coding, body) => (response) => { response.writeHead(200, { "content-encoding": coding }).end(body); };
+  for (const [name, reason, given] of [
+    ["gzip that is none", "invalid_envelope", packed("gzip", answer)],
+    ["damaged gzip", "invalid_envelope", packed("gzip", damaged(gzipSync(answer)))],
+    ["damaged deflate", "invalid_envelope", packed("deflate", damaged(deflateSync(answer)))],
+    ["damaged Brotli", "invalid_envelope", packed("br", damaged(brotliCompressSync(answer)))],
+    ["gzip that is cut short", "invalid_envelope", packed("gzip", gzipSync(answer).subarray(0, 40))],
+    ["a coding that nobody knows", "invalid_envelope", packed("unit", gzipSync(answer))],
+    ["a small body that unpacks to over 1 MiB", "invalid_envelope", packed("gzip", gzipSync(Buffer.alloc(1024 * 1024 + 1, 32)))],
+    ["a connection that is cut off", "sealing_key_unavailable", (response) => {
+      response.writeHead(200, { "content-length": answer.length });
+      response.write(answer.subarray(0, 40), () => { response.destroy(); });
+    }],
+  ]) {
+    respond = given;
+    await assert.rejects(made.create({}, client), refusal("SealingKeyError", reason, { step: 1 }), name);
+  }
+  assert.deepEqual(readdirSync(made.dir), []);
+});
 
 test("no more of an answer to the key fetch is read than its limit needs", async (t) => {
   const made = world(t);
@@ -559,10 +603,24 @@ test("a pause that ends late makes no further attempt", async (t) => {
 
 for (const [hint, pause] of [["7", 7000], ["0", 1000]]) {
   test(`Retry-After: ${hint} is a floor under the pause`, async (t) => {
+    for (const status of [429, 500, 503]) {
+      const { gateway, create, time } = world(t);
+      gateway.createAnswers.push(() => refuse(status, "unit", { headers: { "retry-after": hint } }));
+      await create();
+      assert.deepEqual(time.pauses, [pause], String(status));
+    }
+  });
+}
+
+for (const [name, answer] of [
+  ["a 409", (headers) => refuse(409, "sealing_key_unknown", { headers })],
+  ["a 202 without a receipt", (headers, request, gateway) => reply(202, gateway.batch(gateway.open(request)), headers)],
+]) {
+  test(`Retry-After on ${name} moves nothing: only a 429 and a 5xx say when to ask again`, async (t) => {
     const { gateway, create, time } = world(t);
-    gateway.createAnswers.push(() => refuse(503, "unit", { headers: { "retry-after": hint } }));
-    await create();
-    assert.deepEqual(time.pauses, [pause]);
+    gateway.createAnswers.push((request) => answer({ "retry-after": "5" }, request, gateway));
+    assert.equal(await (await create({ timeout: 3000 })).state(), "accepted");
+    assert.deepEqual(time.pauses, [1000]);
   });
 }
 

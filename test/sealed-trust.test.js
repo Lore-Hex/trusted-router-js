@@ -154,6 +154,20 @@ test("a trust fetch ends after 10 seconds, wherever it is, and at an abort", asy
   assert.equal(await new Promise((resolve) => { server.getConnections((_, open) => resolve(open <= 4)); }), true);
 });
 
+test("a trust fetch that ends after its 10 seconds gives nothing, though its timer comes late", async (t) => {
+  let now = 0;
+  let took;
+  const { options } = await host(t, ["unit.invalid"], (response) => {
+    now += took; // the whole process stood still for so long
+    response.end("12345");
+  });
+  t.mock.method(performance, "now", () => now);
+  for (const [ms, given] of [[10_000, "12345"], [10_001, undefined]]) {
+    took = ms;
+    assert.equal((await trustFetchWith(options)(url, 5))?.toString(), given);
+  }
+});
+
 // --- the check ---
 
 const [primary, mirror] = HOSTS;

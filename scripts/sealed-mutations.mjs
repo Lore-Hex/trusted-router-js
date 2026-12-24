@@ -113,6 +113,7 @@ group(trust, "sealed-trust", [
   ["a compressed body", "a trust fetch gives nothing for a compressed body", ' || coding !== "identity"', ""],
   ["the size while it is read", "a trust fetch gives nothing for a body past the limit", "size > limit) stop();\n        else chunks", "false) stop();\n        else chunks"],
   ["the time of a fetch", "a trust fetch ends after 10 seconds", "setTimeout(stop, fetchMs)", "setTimeout(stop, 2 * fetchMs)"],
+  ["the time at the end of a fetch", "a trust fetch that ends after its 10 seconds gives nothing", " && performance.now() - begun <= fetchMs", ""],
   ["an abort", "a trust fetch ends after 10 seconds", 'signal?.addEventListener("abort", stop, { once: true });\n    if', "if"],
   ["the packages before any fetch", "without the packages the check refuses at step 4", "    await this.ready();\n", ""],
   ["the answer's form before any fetch", "an answer out of its form is refused at step 1", "    parseEnvelope(answer); // step 1, before any evidence is fetched\n", ""],
@@ -403,6 +404,7 @@ group(engine, "sealed-batches", [
   ["one more key check", "when the evidence has gone stale at the decision", "again || !(error", "true || !(error"],
   ["only one more key check", "when the evidence has gone stale at the decision", "again || !(error", "!(error"],
   ["a disagreement is not asked about again", "an endless disagreement of two lists", ' || error.reason === "custody_list_conflict"', ""],
+  ["a key answer that does not decode", "without a sealing key nothing is sealed or left: the fetch does not decode", "!answered(reply) && reply.undecoded"],
   ["the files of a new batch", "a file that exists is never written over", "if (!fs.existsSync(taken)) continue;", "continue;"],
   ["an empty file at a new batch's name", "where there are no hard links, what an ended create left is empty", "info?.isFile() && info.size === 0n"],
   ["the folder of the body", "when the body has its name and the folder cannot be synced", "const unsynced = syncFolder(place.body);", "const unsynced = null;"],
@@ -427,6 +429,7 @@ group(engine, "sealed-batches", [
   ["an acceptance that is saved while a refusal is written", "an acceptance that another program saves while a refusal is written", 'current.state === "accepted" ? null : { ...current, state: "refused", refusal, receipt: null }', '({ ...current, state: "refused", refusal, receipt: null })'],
   ["a refused job accepted meanwhile", "a job accepted meanwhile by another process is not moved back", 'if (after.state === "accepted") return after;', ""],
   ["a job not taken, accepted meanwhile", "a job accepted meanwhile by another process is not moved back", 'if (current.state === "accepted") return current; // another sending', "// another sending"],
+  ["the hint of a gateway that is busy", "Retry-After on a 409 moves nothing", "status !== null && isBusy(status) ? retryAfterOf(reply) : null", "retryAfterOf(reply)"],
   ["evidence that says it is sealed", "after a signed refusal, a read that does not say that it is sealed", 'memberOf(document, "sealed") !== true'],
   ["the key of a create's requests", "a create goes with the key that it was checked with", "...(call.apiKey === null ? {} : { apiKey: call.apiKey }),\n  };\n  let pause", "};\n  let pause"],
 ]);
@@ -445,9 +448,11 @@ group(engine, "sealed-batch-reads", [
   ["the job of a job object", "a job object never follows a file that now holds another batch", "results: (call) => results(call, place, id)", "results: (call) => results(call, place, readJobFile(place).batchId)"],
   ["a missing external key", "a result key kept elsewhere", "external === null) {\n    throw new SealedJobFileError(`the job's result key", "false) {\n    throw new SealedJobFileError(`the job's result key"],
   ["the clock before another read", "reading the job file again before a read takes", "      inTime = machine.elapsed() <= deadline;\n", ""],
+  ["the gateway's hint for the next read", "wait pauses for as long as the gateway says", "pauseFor(status.retryAfter, pause)", "pause"],
   ["an abort between two results", "an abort between two results ends the iteration", "    call.signal?.throwIfAborted(); // since the answer before was given\n", ""],
   ["an abort while an answer is opened", "an abort while an answer is opened gives nothing of it", "    call.signal?.throwIfAborted(); // while this one was opened\n", ""],
   ["the folder of a replaced job's file", "the replaced batch's job file is looked for", "path.dirname(place.file) + path.sep + jobFile", "path.join(path.dirname(place.file), jobFile)"],
+  ["the caller's own copy of a report", "a report is the caller's own copy", "return { ...report, jobFileFound };", "return Object.assign(report, { jobFileFound });"],
 ]);
 
 const facade = "batches.ts";
@@ -460,7 +465,8 @@ group(facade, "sealed-batches", [
   ["the batch's own key", "a create goes with the key that it was checked with", "apiKey ?? client.apiKey", "client.apiKey"],
   ["a default header with another key", "a create carries the client's headers, and no other key", '    sent.delete("x-api-key");\n', ""],
   ["a call that is given up", "a call that is given up ends with the signal's reason", "    signal?.throwIfAborted();\n    const { code, name }", "    const { code, name }"],
-  ["what a failure may say", "a failure is named by its kind, and nothing of it is quoted", 'return { failure: code ?? name };', "return { failure: String(error) };"],
+  ["what a failure may say", "a failure is named by its kind, and nothing of it is quoted", "failure: code ?? name,", "failure: String(error),"],
+  ["an answer that does not decode", "over a real connection, a key answer that does not decode", "decoderCode.test(code)", "false"],
   ["a fetch that does not listen to an abort", "an abort ends the wait for an answer to the sealing key", "await unlessAborted(sent, signal, ({ body }) => { letGo(body); })", "await sent"],
   ["an answer that comes after an abort", "an abort ends the wait for an answer to a create", ", ({ body }) => { letGo(body); })", ")"],
   ["a stream that does not listen to an abort", "an abort ends the reading of an answer to a create", "await unlessAborted(reader.read(), signal)", "await reader.read()"],

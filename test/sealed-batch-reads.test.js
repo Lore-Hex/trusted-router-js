@@ -271,6 +271,18 @@ test("wait gives up when no further read fits in its time", async (t) => {
   await assert.rejects(job.wait({}), /^TypeError: timeout must be/);
 });
 
+test("wait pauses for as long as the gateway says, and no longer than its own time", async (t) => {
+  const { job, gateway, batch, time } = await given(t);
+  const running = () => reply(200, gateway.running(batch), { "retry-after": "7" });
+  gateway.readAnswers.push(running);
+  batch.ended = true;
+  assert.equal((await job.wait({ timeout: 60_000 })).ended, true);
+  assert.deepEqual([time.pauses, gateway.seen.length], [[7000], 2]);
+  gateway.readAnswers.push(running);
+  await assert.rejects(job.wait({ timeout: 6000 }), readError("timeout", "timeout"));
+  assert.deepEqual([time.pauses, gateway.seen.length], [[7000], 3]); // no pause, and no further read
+});
+
 test("reading the job file again before a read takes of the time too", async (t) => {
   const { job, time, gateway, file } = await given(t);
   const { openSync: open } = fs;
@@ -479,6 +491,16 @@ test("a batch sealed again names the one it replaces, and each read looks for th
   assert.deepEqual((await job.refresh()).replaced,
     { batchId: first.batchId, jobFile: file(), accepted: true, jobFileFound: false, evidence: "receipt" });
   assert.equal(gateway.seen.length, 6);
+});
+
+test("a report is the caller's own copy, and what was verified stays as it was found", async (t) => {
+  const { job, first, batch, gateway, file } = await replacing(t);
+  for (let count = 0; count < 3; count++) {
+    const { replaced } = await job.refresh();
+    assert.deepEqual(replaced, { batchId: first.batchId, jobFile: file(), accepted: true, jobFileFound: true, evidence: "receipt" });
+    Object.assign(replaced, { batchId: "unit", jobFile: "unit", accepted: false, evidence: null });
+    gateway.readAnswers.push(() => reply(200, gateway.running(batch)), () => refuse(404, "not_found"));
+  }
 });
 
 test("the replaced batch is checked with its own epoch's key", async (t) => {
