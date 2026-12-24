@@ -3,18 +3,21 @@
 // address, or a table of answers.
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
+import { readdirSync } from "node:fs";
 import https, { createServer } from "node:https";
 import test from "node:test";
 import { rootCertificates } from "node:tls";
 import { gzipSync } from "node:zlib";
 import { GCP_JWKS_URI } from "../dist/attestation.js";
 import { BUNDLE_PATH, HOSTS, LIST_PATH } from "../dist/internal/sealed-custody.js";
+import { machine } from "../dist/internal/sealed-engine.js";
 import { SealingKeyError } from "../dist/internal/sealed-errors.js";
 import { decideThen } from "../dist/internal/sealed-evidence.js";
 import { SUITE_X25519 } from "../dist/internal/sealed-formats.js";
 import { ProductionSealingKeyChecker, trustFetchWith } from "../dist/internal/sealed-trust.js";
 import { Authority, NOW, standIn } from "./support/sealed-authority.js";
 import { Holder } from "./support/sealed-evidence.js";
+import { world } from "./support/sealed-gateway.js";
 
 const authority = new Authority();
 const holder = new Holder();
@@ -335,3 +338,56 @@ test("an aborted check stops waiting, and the update goes on for the others", as
   await assert.rejects(state.check(holder.answer(), stop.signal), (error) => error === reason);
   assert.equal(state.updates, 1);
 });
+
+// --- a create that is given up while the check waits ---
+
+const google = new URL(GCP_JWKS_URI).hostname;
+for (const [what, held, count] of [
+  ["Google's key set", (name) => name === google, 1],
+  ["both hosts' lists and bundles", (name) => name !== google, 4],
+]) {
+  test(`an abort of a create that waits for ${what} closes its connections, and leaves nothing`, { timeout: 10_000 }, async (t) => {
+    const { gateway, dir, file, create } = world(t);
+    const stop = new AbortController();
+    const reason = { unit: "no Error" };
+    const raw = gateway.epoch.list();
+    const files = {
+      [new URL(GCP_JWKS_URI).pathname]: spell(gateway.epoch.keySet()), [LIST_PATH]: raw, [BUNDLE_PATH]: spell(authority.bundle(raw)),
+    };
+    const closed = [];
+    let holds = false;
+    let during;
+    const names = [google, ...HOSTS.map((address) => new URL(address).hostname)];
+    const { options } = await host(t, names, (response, { headers, socket, url: path }) => {
+      if (!holds || !held(headers.host.split(":")[0])) {
+        response.end(files[path]);
+        return;
+      }
+      closed.push(new Promise((resolve) => { socket.once("close", resolve); }));
+      if (closed.length < count) return;
+      during = readdirSync(dir);
+      stop.abort(reason);
+    });
+    const fetch = trustFetchWith(options);
+    let signal;
+    machine.checker = new ProductionSealingKeyChecker({
+      fetch: (address, limit, given) => {
+        assert.equal(given, signal, address);
+        return fetch(address, limit, given);
+      },
+      sigstore: () => ({ ...standIn, packagedRoot: updated, updatedRoot: updated }),
+      clock: () => NOW,
+    });
+    // One that nobody gives up, so that the Sigstore root is not due for an update in the next.
+    await create({ jobFile: file("first.sealed.json") });
+    const [before, asked] = [readdirSync(dir), gateway.seen.length];
+    holds = true;
+    ({ signal } = stop);
+    await assert.rejects(create({ signal }), (error) => error === reason);
+    await Promise.all(closed);
+    assert.equal(closed.length, count);
+    // The body's file had its temporary name while the check waited.
+    assert.deepEqual([during.length, readdirSync(dir)], [before.length + 1, before]);
+    assert.deepEqual(gateway.asked.slice(asked), ["GET /sealing-key"]);
+  });
+}

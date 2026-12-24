@@ -14,9 +14,11 @@ import { signingPair } from "./support/sealed-evidence.js";
 import { meanwhile } from "./support/sealed-files.js";
 import { lost, orders, refusal, refuse, reply, world } from "./support/sealed-gateway.js";
 import { vectors, XWING } from "./support/sealed-vectors.js";
+import { machine } from "../dist/internal/sealed-engine.js";
 import { SealedBatchReadError, SealedFormatError } from "../dist/internal/sealed-errors.js";
 import { SUITE_X25519 } from "../dist/internal/sealed-formats.js";
 
+const { sleep } = machine; // as the library ships it
 const other = signingPair();
 const readError = (reason, outcome, more = {}, text) => refusal("SealedBatchReadError", reason, { outcome, ...more }, text);
 const check = (number, reason) => refusal("SealedCheckError", reason, { check: number });
@@ -218,7 +220,7 @@ test("a read goes with the client's key of the moment", async (t) => {
   assert.equal(gateway.seen[0].headers.get("authorization"), "Bearer unit-later");
 });
 
-test("a call given up during a pause ends with the signal's reason", async (t) => {
+test("a read given up before its answer comes ends with the signal's reason, and the next one too", async (t) => {
   const { job, gateway } = await given(t);
   const stop = new AbortController();
   gateway.readAnswers.push(() => {
@@ -229,6 +231,31 @@ test("a call given up during a pause ends with the signal's reason", async (t) =
   await assert.rejects(job.refresh({ signal: stop.signal }), /unit: enough/);
   assert.equal(gateway.seen.length, 1);
 });
+
+for (const [name, call, answers] of [
+  ["a create", ({ create, file }, signal) => create({ jobFile: file("next.sealed.json"), signal }), "createAnswers"],
+  ["a read", ({ job }, signal) => job.refresh({ signal }), "readAnswers"],
+  ["wait, between two reads", ({ job }, signal) => job.wait({ timeout: 60_000, signal }), null],
+]) {
+  test(`an abort during a pause ends it at once, and nothing more is asked: ${name}`, { timeout: 10_000 }, async (t) => {
+    const made = await given(t);
+    const { gateway } = made;
+    const stop = new AbortController();
+    const reason = { unit: "no Error" };
+    if (answers) gateway[answers].push(lost);
+    let begun;
+    machine.sleep = (ms, signal) => {
+      assert.equal(signal, stop.signal);
+      const pause = sleep(ms, signal);
+      begun = { ms, asked: gateway.seen.length, at: performance.now() };
+      stop.abort(reason); // the pause has begun
+      return pause;
+    };
+    await assert.rejects(call(made, stop.signal), (error) => error === reason);
+    assert.ok(performance.now() - begun.at < begun.ms, "the rest of the pause is not waited for");
+    assert.deepEqual([begun.asked > 0, gateway.seen.length], [true, begun.asked]);
+  });
+}
 
 test("an abort ends a read while its verified connection is set up, and closes that connection", async (t) => {
   const { clientOf, file } = await given(t);

@@ -1205,6 +1205,23 @@ test("a job file that now holds another batch is not written", async (t) => {
   assert.ok(existsSync(body()));
 });
 
+test("the body stays when the job file does not say accepted right before the body would go", async (t) => {
+  const { gateway, client, create, file, body } = world(t);
+  const { renameSync: rename } = fs;
+  gateway.createAnswers.push((request) => {
+    const sealed = readFileSync(file());
+    t.mock.method(fs, "renameSync", (from, to) => {
+      rename(from, to);
+      writeFileSync(file(), sealed); // another program puts back what it had read before
+    }, { times: 1 });
+    return gateway.accept(request);
+  });
+  const job = await create();
+  assert.deepEqual([await job.state(), existsSync(body())], ["sealed", true]);
+  // So the two are still a job, whose bytes can go again.
+  assert.equal(await (await client.batches.create({ jobFile: file() })).state(), "accepted");
+});
+
 test("a body that is replaced while its job is accepted stays", async (t) => {
   const { gateway, create, body } = world(t);
   gateway.createAnswers.push((request) => {

@@ -129,6 +129,15 @@ group(trust, "sealed-trust", [
   ["an updated root is used", "the root is updated at the first check, then after 12 hours", "      this.#custody.use(updated);\n", ""],
   ["one update at a time", "checks at the same time share one update and one history", "this.#updating ??= this", "this.#updating = this"],
   ["an aborted check", "an aborted check stops waiting", "await unlessAborted(this.#updating, signal);", "await this.#updating;"],
+  ["the signal of the key set's fetch", "an abort of a create that waits for Google's key set", "maxKeySet, signal);", "maxKeySet);"],
+  ["an abort while the key set is fetched", "an abort of a create that waits for Google's key set", "maxKeySet, signal);\n    signal?.throwIfAborted();", "maxKeySet, signal);"],
+  ["the signal of a host's files", "an abort of a create that waits for both hosts' lists", "this.#pair(host, signal)", "this.#pair(host)"],
+  ["the signal of a list's fetch", "an abort of a create that waits for both hosts' lists", "MAX_CUSTODY_LIST_BYTES, signal)", "MAX_CUSTODY_LIST_BYTES)"],
+  ["the signal of a bundle's fetch", "an abort of a create that waits for both hosts' lists", "MAX_CUSTODY_BUNDLE_BYTES, signal)", "MAX_CUSTODY_BUNDLE_BYTES)"],
+  ["an abort while the lists are fetched", "an abort of a create that waits for both hosts' lists", "this.#pair(host, signal)));\n    signal?.throwIfAborted();", "this.#pair(host, signal)));"],
+]);
+group("internal/sealed-engine.ts", "sealed-trust", [
+  ["the signal of the key's check", "an abort of a create that waits for Google's key set", "suites, call.signal ?? undefined)", "suites)"],
 ]);
 
 const custody = "internal/sealed-custody.ts";
@@ -436,6 +445,7 @@ group(engine, "sealed-batches", [
   ["a signed refusal looks for the batch", "after a signed refusal, a receipt found by the id", "        if (found) return accept(place, job, found.receipt);\n        const { refusal }", "        const { refusal }"],
   ["an acceptance that is saved while a refusal is written", "an acceptance that another program saves while a refusal is written", 'current.state === "accepted" ? null : { ...current, state: "refused", refusal, receipt: null }', '({ ...current, state: "refused", refusal, receipt: null })'],
   ["a refused job accepted meanwhile", "a job accepted meanwhile by another process is not moved back", 'if (after.state === "accepted") return after;', ""],
+  ["an acceptance right before the body goes", "the body stays when the job file does not say accepted", ' && readJobFile(place, job.batchId).state === "accepted") {', ") {"],
   ["a job not taken, accepted meanwhile", "a job accepted meanwhile by another process is not moved back", 'if (current.state === "accepted") return current; // another sending', "// another sending"],
   ["the hint of a gateway that is busy", "Retry-After on a 409 moves nothing", "status !== null && isBusy(status) ? retryAfterOf(reply) : null", "retryAfterOf(reply)"],
   ["evidence that says it is sealed", "after a signed refusal, a read that does not say that it is sealed", 'memberOf(document, "sealed") !== true'],
@@ -456,6 +466,7 @@ group(engine, "sealed-batch-reads", [
   ["the replaced job is the same", "a job that is accepted, or changes, while its replacement is prepared", "now.batchId !== before.batchId || now.epochId !== before.epochId\n      || !now.resultSigningKey.equals(before.resultSigningKey)"],
   ["the job of a job object", "a job object never follows a file that now holds another batch", "results: (call) => results(call, place, id)", "results: (call) => results(call, place, readJobFile(place).batchId)"],
   ["a missing external key", "a result key kept elsewhere", "external === null) {\n    throw new SealedJobFileError(`the job's result key", "false) {\n    throw new SealedJobFileError(`the job's result key"],
+  ["the signal of a pause", "an abort during a pause ends it at once, and nothing more is asked", "await machine.sleep(ms, signal);", "await machine.sleep(ms, null);"],
   ["the clock before another read", "reading the job file again before a read takes", "      inTime = machine.elapsed() <= deadline;\n", ""],
   ["the gateway's hint for the next read", "wait pauses for as long as the gateway says", "pauseFor(status.retryAfter, pause)", "pause"],
   ["an abort between two results", "an abort between two results ends the iteration", "    call.signal?.throwIfAborted(); // since the answer before was given\n", ""],
