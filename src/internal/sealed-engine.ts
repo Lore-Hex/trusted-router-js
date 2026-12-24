@@ -8,8 +8,8 @@ import fs, { type BigIntStats } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
-  ExternalResultKey, NoAnswer, OpenedBatch, RawAnswer, SealedBatchResult, SealedBatchState, SealedBatchStatus,
-  SealedBatchSummary, SealedCall, SealedRequest,
+  CalledPath, ExternalResultKey, NoAnswer, OpenedBatch, RawAnswer, SealedBatchResult, SealedBatchState,
+  SealedBatchStatus, SealedBatchSummary, SealedCall, SealedRequest,
 } from "../batches.js";
 import { isRecord } from "./records.js";
 import { createFrame, createOwner, itemAAD, maxBody, maxRequests, type Pool } from "./sealed-create.js";
@@ -130,15 +130,21 @@ async function ask(call: SealedCall, request: SealedRequest): Promise<Reply> {
 // --- the job as the client holds it ------------------------------------------------------
 
 function pathOf(file: string | URL): string {
-  if (file instanceof URL) return fileURLToPath(file);
-  if (typeof file !== "string" || !file) throw new TypeError("a job file is named by a path or a file URL");
-  return file;
+  const given = file instanceof URL ? fileURLToPath(file) : file;
+  if (typeof given !== "string" || !given) throw new TypeError("a job file is named by a path or a file URL");
+  // Taking such a path apart finds a file where the caller named a folder.
+  const name = path.basename(given);
+  if (given.endsWith("/") || given.endsWith(path.sep) || name === "." || name === "..") {
+    throw new SealedJobFileError("the path of a job file ends with a separator, `.` or `..`, so it names a folder",
+      "job_file_invalid", given);
+  }
+  return given;
 }
 
 /** Where a new job goes. A folder that is not there is the file system's own error. */
-export const newPlace = (file: string | URL): JobPlace => placeOf(pathOf(file));
+export const newPlace = ({ file, from }: CalledPath): JobPlace => placeOf(pathOf(file), from);
 /** Where a job is that should be there. */
-export const oldPlace = (file: string | URL): JobPlace => placeOfJob(pathOf(file));
+export const oldPlace = ({ file, from }: CalledPath): JobPlace => placeOfJob(pathOf(file), from);
 
 const viewOf = ({ header, enc, epoch }: JobFile): BatchView =>
   batchView({ header, enc, epoch: epoch.id, signingPublic: epoch.resultSigningKey });

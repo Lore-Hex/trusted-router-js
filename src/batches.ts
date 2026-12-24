@@ -135,7 +135,12 @@ export interface SealedBatchCallOptions {
 }
 
 export interface StoredSealedBatch extends SealedBatchCallOptions {
-  /** Its path. The folder is looked up once, when the call begins, with every link on the way. */
+  /**
+   * Its path, which ends with the file's name. A relative one starts in the folder
+   * that the process is in when you make the call. Links on the way are followed
+   * when the library first opens the folder, which is a moment after the call: one
+   * that you switch in between can lead elsewhere.
+   */
   jobFile: string | URL;
   resultKey?: ExternalResultKey;
 }
@@ -160,6 +165,13 @@ export interface UnsealedBatch {
 }
 
 // --- between this module and the engine, internal/sealed-engine.ts -------------------------
+
+/** A job file's path as a call found it. */
+export interface CalledPath {
+  readonly file: string | URL;
+  /** The folder that the process was in, or null when it had none that can be named. */
+  readonly from: string | null;
+}
 
 /** A request of a sealed call. */
 export interface SealedRequest {
@@ -225,6 +237,20 @@ async function sealedEngine(): Promise<Engine> {
   const engine: Partial<Engine> = await import("./internal/sealed-engine.js");
   if (!isEngine(engine)) throw new Error("Sealed batches need Node: a job file needs a file system.");
   return engine;
+}
+
+/**
+ * Read in the call itself. The engine takes the path apart only once it is
+ * loaded, and by then the process can be in another folder, and a URL changed.
+ */
+function calledPath(file: string | URL): CalledPath {
+  let from: string | null = null;
+  try {
+    from = process.cwd();
+  } catch {
+    // A browser has no process, and a folder can be gone. Then the path stays as it is.
+  }
+  return { file: file instanceof URL ? new URL(file) : file, from };
 }
 
 const createTimeout = 300_000;
@@ -459,16 +485,18 @@ export class Batches {
   create(options: StoredSealedBatch): Promise<SealedBatchJob>;
   async create(options: StoredSealedBatch & Partial<NewSealedBatch>): Promise<SealedBatchJob> {
     const { endpoint, model, requests, pool, keepCustomIds, replaces, resultKey } = options;
+    const jobFile = calledPath(options.jobFile);
+    const replaced = replaces == null ? null : calledPath(replaces);
     const call = callOf(this.#client, options, createTimeout, resultKey);
     const engine = await sealedEngine();
     call.signal?.throwIfAborted();
     let place;
     let created;
     if (endpoint != null && model != null && requests != null) {
-      place = engine.newPlace(options.jobFile);
+      place = engine.newPlace(jobFile);
       created = await engine.create(call, place, {
         endpoint, model, requests, pool: pool ? { ...pool } : null, keepCustomIds: keepCustomIds ?? true,
-        replaces: replaces == null ? null : engine.oldPlace(replaces),
+        replaces: replaced === null ? null : engine.oldPlace(replaced),
       });
     } else if (endpoint != null || model != null || requests != null) {
       throw new TypeError("a new sealed batch needs endpoint, model and requests; to send a stored body again, pass "
@@ -479,7 +507,7 @@ export class Batches {
         throw new TypeError(`${extra.map(([name]) => name).join(", ")} only go with a new batch; to send a stored body `
           + "again, pass jobFile alone");
       }
-      place = engine.oldPlace(options.jobFile);
+      place = engine.oldPlace(jobFile);
       created = await engine.resend(call, place);
     }
     return new SealedBatchJob(this.#client, place.given, engine.openJob(place, created.batchId), resultKey);
@@ -487,8 +515,9 @@ export class Batches {
 
   /** Open a job file, which is checked to hold together. No network. */
   async open(jobFile: string | URL, { resultKey }: Pick<StoredSealedBatch, "resultKey"> = {}): Promise<SealedBatchJob> {
+    const called = calledPath(jobFile);
     const engine = await sealedEngine();
-    const place = engine.oldPlace(jobFile);
+    const place = engine.oldPlace(called);
     return new SealedBatchJob(this.#client, place.given, engine.openJob(place), resultKey);
   }
 

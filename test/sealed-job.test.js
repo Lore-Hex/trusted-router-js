@@ -169,6 +169,11 @@ test("the system says where a job file is, and the caller's spelling is kept for
   fs.writeFileSync(join(directory, "data/orders.json"), "mine");
   assert.throws(() => writeNew(given, "first"), { reason: "job_file_exists", path: given });
   const [here, there] = [process.cwd(), join(directory, "data")];
+  // A folder that is named with a relative path goes in front of it as it is.
+  const place = { file: join(directory, "data/orders.json"), body: join(directory, "data/orders.body") };
+  assert.deepEqual(placeOf("orders.json", there), { given: "orders.json", ...place });
+  assert.deepEqual(placeOf("current/../orders.json", directory), { given: "current/../orders.json", ...place });
+  assert.deepEqual(placeOfJob(given, here), { given, ...place });
   process.chdir(there);
   try {
     assert.deepEqual(placeOf("orders.json"), { given: "orders.json", file: join(there, "orders.json"), body: join(there, "orders.body") });

@@ -427,6 +427,56 @@ const isEmpty = (path, name = basename(path)) => (error) => {
   assert.deepEqual(rest.map((sentence) => sentence.split(" ", 5).join(" ")), ["If a new batch was", "If the file may ever"]);
   return refusal("SealedJobFileError", "job_file_empty", { path })(error);
 };
+test("a relative path starts in the folder that the process is in at the call, wherever it goes after that", async (t) => {
+  const { gateway, create, client, dir } = world(t);
+  const [first, second] = [join(dir, "first"), join(dir, "second")];
+  for (const name of [join(first, "data/child"), second]) mkdirSync(name, { recursive: true });
+  symlinkSync("data/child", join(first, "current"));
+  const here = process.cwd();
+  /** Make the call in the first folder, and be in the second as soon as it has given its promise. */
+  const called = (call) => {
+    process.chdir(first);
+    const made = call();
+    process.chdir(second);
+    return made;
+  };
+  try {
+    gateway.createAnswers.push((request) => { gateway.open(request); return lost(); });
+    await assert.rejects(called(() => create({ jobFile: "old.json", timeout: 0 })), uncertain("no_answer", { jobFile: "old.json" }));
+    assert.deepEqual(readdirSync(first), ["current", "data", "old.body", "old.json"]);
+    assert.equal(await (await called(() => client.batches.open("old.json"))).state(), "sealed");
+    const job = await called(() => create({ jobFile: "new.json", replaces: "old.json" }));
+    assert.equal(job.jobFile, "new.json"); // as it was given
+    assert.equal(await (await called(() => client.batches.create({ jobFile: "old.json" }))).state(), "accepted");
+    await called(() => create({ jobFile: "current/../linked.json" })); // in data, for the system
+    const url = pathToFileURL(join(first, "url.json"));
+    await called(() => {
+      const made = create({ jobFile: url });
+      url.href = pathToFileURL(join(second, "url.json")).href;
+      return made;
+    });
+  } finally {
+    process.chdir(here);
+  }
+  assert.deepEqual([first, join(first, "data"), second].map((name) => readdirSync(name)),
+    [["current", "data", "new.json", "old.json", "url.json"], ["child", "linked.json"], []]);
+});
+
+test("a path that ends with a separator or a dot names a folder, and no job file", async (t) => {
+  const { gateway, create, client, dir, file } = world(t);
+  await create();
+  const refused = (path) => refusal("SealedJobFileError", "job_file_invalid", { path }, /so it names a folder$/);
+  for (const end of ["/", "/.", "/.."]) {
+    const [free, taken] = [file("q.json") + end, file() + end];
+    for (const [call, path] of [
+      [() => create({ jobFile: free }), free], [() => client.batches.create({ jobFile: taken }), taken],
+      [() => client.batches.open(taken), taken], [() => create({ jobFile: file("q.json"), replaces: taken }), taken],
+    ]) await assert.rejects(call, refused(path), path);
+  }
+  await assert.rejects(client.batches.open(pathToFileURL(`${file()}/`)), refused(`${file()}/`));
+  assert.deepEqual([readdirSync(dir), gateway.asked.length], [["orders.sealed.json"], 2]);
+});
+
 const noLinks = (t) => t.mock.method(fs, "linkSync", () => { throw Object.assign(new Error("unit"), { code: "ENOTSUP" }); });
 
 test("where there are no hard links, what an ended create left is empty, and nothing of it was sent", async (t) => {

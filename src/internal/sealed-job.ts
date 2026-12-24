@@ -101,16 +101,18 @@ export interface JobPlace {
   readonly body: string;
 }
 
-export function placeOf(given: string): JobPlace {
-  const folder = fs.realpathSync.native(path.dirname(given));
+/** A relative path starts in the folder `from`, or, without one, in the process's own at this moment. */
+export function placeOf(given: string, from: string | null = null): JobPlace {
+  const whole = from === null || path.parse(given).root ? given : from + path.sep + given;
+  const folder = fs.realpathSync.native(path.dirname(whole));
   const name = path.basename(given);
   return { given, file: path.join(folder, name), body: path.join(folder, bodyFileName(name)) };
 }
 
 /** The place of a job file that should be there: without its folder there is no job file. */
-export function placeOfJob(given: string): JobPlace {
+export function placeOfJob(given: string, from: string | null = null): JobPlace {
   try {
-    return placeOf(given);
+    return placeOf(given, from);
   } catch (error) {
     throw errorCode(error) === "ENOENT" ? missingFile(given) : unfitFile(given);
   }
