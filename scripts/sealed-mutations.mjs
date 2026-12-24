@@ -467,7 +467,6 @@ const facade = "batches.ts";
 group(facade, "sealed-batches", [
   ["a bare key fetch", "the sealing key is fetched without anything of the client's", "  if (anonymous) {\n    // Like", "  if (false) {\n    // Like"],
   ["a redirect", "no redirect is followed", 'method, redirect: "manual"', "method"],
-  ["the bytes that are read", "no more of an answer to the key fetch is read", "size <= limit;", ";"],
   ["the body of a refused key answer", "nothing of a refused key answer's body is read", "anonymous && status !== 200"],
   ["user information in a URL", "a URL with user information is asked nothing", "username || password"],
   ["the batch's own key", "a create goes with the key that it was checked with", "apiKey ?? client.apiKey", "client.apiKey"],
@@ -477,8 +476,6 @@ group(facade, "sealed-batches", [
   ["an answer that does not decode", "over a real connection, a key answer that does not decode", "decoderCode.test(code)", "false"],
   ["a fetch that does not listen to an abort", "an abort ends the wait for an answer to the sealing key", "await unlessAborted(sent, signal, ({ body }) => { letGo(body); })", "await sent"],
   ["an answer that comes after an abort", "an abort ends the wait for an answer to a create", ", ({ body }) => { letGo(body); })", ")"],
-  ["a stream that does not listen to an abort", "an abort ends the reading of an answer to a create", "await unlessAborted(reader.read(), signal)", "await reader.read()"],
-  ["a stream that does not end", "a stream that does not end when it is cancelled holds nothing up", "    letGo(reader);\n", "    await reader.cancel();\n"],
   ["the folder at the call", "a relative path starts in the folder that the process is in at the call", "    from = process.cwd();\n", ""],
   ["a URL at the call", "a relative path starts in the folder that the process is in at the call", "file instanceof URL ? new URL(file) : file", "file"],
   ["an abort before a call", "a call whose signal has fired gets its reason", "  stop?.throwIfAborted();\n", ""],
@@ -505,6 +502,14 @@ group("internal/abort.ts", "abort", [
   ["what comes after an abort", "what comes after an abort goes to .drop. alone", "  if (signal.aborted) result.then(drop).catch(() => {});\n", ""],
   ["a failure after an abort", "what comes after an abort goes to .drop. alone", ".catch(() => {})", ""],
 ]);
+group("internal/body.ts", "sealed-batches", [
+  ["the bytes that are read", "no more of an answer to the key fetch is read", "size <= limit;", ";"],
+  ["a stream that does not listen to an abort", "an abort ends the reading of an answer to a create", "await unlessAborted(reader.read(), signal)", "await reader.read()"],
+  ["a stream that does not end", "a stream that does not end when it is cancelled holds nothing up", "    letGo(reader);\n", "    await reader.cancel();\n"],
+]);
+group("internal/body.ts", "attestation", [
+  ["a body of another library", "key set: an answer that is no success is given back unread", "(async () => rest?.cancel?.())().catch(() => {});", "rest?.cancel?.().catch(() => {});"],
+]);
 const setUp = (step) => `an abort ends the set-up of a session during the ${step}`;
 group("session.ts", "session", [
   ["an abort before the set-up", setUp("handshake"), "  signal?.throwIfAborted();\n", ""],
@@ -512,18 +517,26 @@ group("session.ts", "session", [
   ["an abort before the attestation response", setUp("attestation response"), "      timeoutMs,\n    }), signal);", "      timeoutMs,\n    }), null);"],
   ["the signal of the key set", setUp("fetch of the key set"), "      jwksUrl,\n      signal,\n", "      jwksUrl,\n"],
   ["an error that nobody else can hear", "a connection that is reset while the key set is fetched", '  socket.on("error", onError);\n', ""],
-  ["an abort in the check of the token", setUp("check of the token"), "await unlessAborted(assertSocketPinnable(socket, socketState), signal);", "await assertSocketPinnable(socket, socketState);"],
+  ["an abort in the check of the token", "an abort closes the connection though the token's signature is still being checked", "await unlessAborted(checking, signal)", "await checking"],
+  ["an abort in the last look at the socket", setUp("last look at the socket"), "await unlessAborted(assertSocketPinnable(socket, socketState), signal);", "await assertSocketPinnable(socket, socketState);"],
 ]);
 group("attestation.ts", "session", [
   ["the signal of the key set's fetch", setUp("fetch of the key set"), "signal ? fetcher(url, { signal }) : fetcher(url)", "fetcher(url)"],
-  ["an abort in the key set's fetch", setUp("fetch of the key set"), "await unlessAborted(sent, signal, ({ body }) => body?.cancel())", "await sent"],
-  ["an abort in the key set's body", setUp("body of the key set"), "await unlessAborted<unknown>(response.json(), signal)", "await response.json()"],
+]);
+group("attestation.ts", "attestation", [
+  ["an abort before the key set's fetch", "key set: a signal that has fired already calls no fetch", "  signal?.throwIfAborted();\n", ""],
+  ["an abort in the key set's fetch", "key set: an abort does not wait for a fetch that does not listen", "await unlessAborted(sent, signal, ({ body }) => { letGo(body); })", "await sent"],
+  ["a key set that comes after an abort", "key set: an abort does not wait for a fetch that does not listen", "sent, signal, ({ body }) => { letGo(body); })", "sent, signal)"],
+  ["an abort in the key set's body", "key set: an abort gives its stream back", 'if (!signal || typeof response.body?.getReader !== "function")', "if (true)"],
+  ["a key set without a stream", "key set: it is read the same with a signal and without one", 'if (!signal || typeof response.body?.getReader !== "function")', "if (!signal)"],
+  ["an unsuccessful answer with the key set", "key set: an answer that is no success is given back unread", "    letGo(response.body);\n", ""],
 ]);
 const deaf = "an abort does not wait for a verification that does not listen to it";
 group("internal/verified-inference.ts", "session", [
   ["the signal of a session's set-up", deaf, "policy, ...(init.signal ? {signal: init.signal} : {})});\n  // A session", "policy});\n  // A session"],
   ["an abort in a session's set-up", deaf, "await unlessAborted(opened, init.signal, late => { late.socket.destroy(); })", "await opened"],
   ["a session that comes after an abort", deaf, "init.signal, late => { late.socket.destroy(); })", "init.signal)"],
+  ["the signal of a request on a session", "an abort closes a verified connection while the answer to its request is awaited", "Object.fromEntries(headers), ...(init.signal ? {signal:init.signal} : {})}", "Object.fromEntries(headers)}"],
 ]);
 
 export const sealedMutations = rows;

@@ -26,6 +26,7 @@
  */
 import type { TrustedRouter } from "./client.js";
 import { unlessAborted } from "./internal/abort.js";
+import { bodyUpTo, letGo } from "./internal/body.js";
 import { isRecord, requireRecord } from "./internal/records.js";
 import type { ReplacedBatch } from "./internal/sealed-errors.js";
 import { errorChain } from "./internal/telemetry.js";
@@ -290,29 +291,6 @@ const decoderCode = /^(?:Z_|ERR_BROTLI_|ERR__ERROR_|ZSTD_)/;
 /** The bytes came, and their content coding did not decode. The network has other codes. */
 const undecoded = (error: unknown): boolean => errorChain(error).filter(isRecord)
   .some(({ code }) => typeof code === "string" && decoderCode.test(code));
-
-/** Let go of what is left of a body, without waiting for it. */
-function letGo(rest: { cancel(): Promise<void> } | null | undefined): void {
-  rest?.cancel().catch(() => {});
-}
-
-/** The body, read no further than the chunk that takes it past `limit`. */
-async function bodyUpTo(response: Response, limit: number, signal: AbortSignal | null): Promise<Uint8Array[]> {
-  const reader = response.body?.getReader();
-  if (!reader) return [];
-  const chunks: Uint8Array[] = [];
-  try {
-    for (let size = 0; size <= limit;) {
-      const { done, value } = await unlessAborted(reader.read(), signal);
-      if (done) break;
-      chunks.push(value);
-      size += value.length;
-    }
-    return chunks;
-  } finally {
-    letGo(reader);
-  }
-}
 
 function requestInit(client: TrustedRouter, request: SealedRequest): RequestInit {
   const { method, headers, body, apiKey, anonymous } = request;

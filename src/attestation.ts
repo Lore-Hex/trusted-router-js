@@ -24,6 +24,7 @@
  */
 
 import { unlessAborted } from "./internal/abort.js";
+import { bodyUpTo, letGo } from "./internal/body.js";
 import { isRecord, errorText } from "./internal/records.js";
 import { fetchTrustRelease, DEFAULT_TRUST_RELEASE_URL } from "./internal/trust.js";
 
@@ -480,18 +481,31 @@ async function fetchJwks(url: string, fetchImpl: typeof fetch, signal: AbortSign
   if (!fetcher) {
     throw new AttestationVerificationError("no fetch available to load JWKS");
   }
+  signal?.throwIfAborted();
   const sent = signal ? fetcher(url, { signal }) : fetcher(url);
-  const response = await unlessAborted(sent, signal, ({ body }) => body?.cancel());
+  const response = await unlessAborted(sent, signal, ({ body }) => { letGo(body); });
   if (!response.ok) {
+    letGo(response.body);
     throw new AttestationVerificationError(
       `JWKS fetch returned HTTP ${response.status}`,
     );
   }
-  const data: unknown = await unlessAborted<unknown>(response.json(), signal);
+  const data = await jsonOf(response, signal);
   if (!isRecord(data) || !Array.isArray(data.keys) || !data.keys.every(isRecord)) {
     throw new AttestationVerificationError("JWKS response missing `keys` array");
   }
   return { keys: data.keys };
+}
+
+/**
+ * What `response.json()` gives. That keeps the stream to itself until its end, so
+ * a body that an abort may end is read here first. A stand-in for a Response, or
+ * one of another library, need not have a stream that can be read so.
+ */
+async function jsonOf(response: Response, signal: AbortSignal | null): Promise<unknown> {
+  if (!signal || typeof response.body?.getReader !== "function") return unlessAborted<unknown>(response.json(), signal);
+  const chunks = await bodyUpTo(response, Infinity, signal);
+  return new Response(new Blob(chunks as BlobPart[])).json();
 }
 
 async function verifyRs256(

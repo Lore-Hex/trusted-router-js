@@ -244,7 +244,10 @@ test("verified inference sends the POST only on the verified socket", async () =
   }
 });
 
-for (const step of ["handshake", "attestation response", "fetch of the key set", "body of the key set", "check of the token"]) {
+for (const step of [
+  "handshake", "attestation response", "fetch of the key set", "body of the key set", "check of the token",
+  "last look at the socket",
+]) {
   // The limit is for a wait that an abort does not end: that is to fail, and not to hang the run.
   test(`an abort ends the set-up of a session during the ${step}, and closes the connection`, { timeout: 10_000 }, async (t) => {
     const keyPair = await genKeypair();
@@ -279,10 +282,15 @@ for (const step of ["handshake", "attestation response", "fetch of the key set",
     await listen(server);
     t.after(() => { server.close(); });
     const keys = [await publicJwk(keyPair)];
+    if (step === "last look at the socket") {
+      const { setImmediate: later } = globalThis;
+      t.mock.method(globalThis, "setImmediate", (...given) => { stop.abort(reason); return later(...given); });
+    }
     const options = {
       baseUrl: `https://localhost:${server.address().port}/v1`, connectIp: "127.0.0.1", ca: TEST_CERT, timeoutMs: 5_000,
       // A set that is given is read when the token is checked.
-      jwks: step === "check of the token" ? { get keys() { stop.abort(reason); return keys; } } : null,
+      jwks: step === "check of the token" ? { get keys() { stop.abort(reason); return keys; } }
+        : step === "last look at the socket" ? { keys } : null,
       policy: { audience: "quill-cloud", imageDigest: "sha256:loopback", imageReference: "localhost/test:session" },
       signal: stop.signal,
     };
@@ -293,6 +301,49 @@ for (const step of ["handshake", "attestation response", "fetch of the key set",
     const looked = t.mock.method(dns, "lookup");
     await assert.rejects(verifyGatewaySession({ ...options, connectIp: null }), (error) => error === reason);
     assert.equal(looked.mock.callCount(), 0);
+  });
+}
+
+for (const verifies of [true, false]) {
+  test(`an abort closes the connection though the token's signature is still being checked, and ${
+    verifies ? "a late success" : "a late failure"} is dropped`, { timeout: 10_000 }, async (t) => {
+    const keyPair = await genKeypair();
+    const certSha = createHash("sha256").update(pemToDer(TEST_CERT)).digest("hex");
+    const stop = new AbortController();
+    const reason = new Error("unit: enough");
+    let closed;
+    const server = createServer({ key: TEST_KEY, cert: TEST_CERT, minVersion: "TLSv1.3" }, (socket) => {
+      closed = new Promise((resolve) => { socket.once("close", resolve); });
+      t.after(() => { socket.destroy(); });
+      socket.on("error", () => {});
+      socket.once("data", async (head) => {
+        const exporter = socket.exportKeyingMaterial(EXPORTER_LENGTH, EXPORTER_LABEL);
+        const body = await makeAttestationBody(keyPair, { certSha, exporter, nonce: parseNonce(head.toString("latin1")) });
+        socket.write(Buffer.concat([Buffer.from(`HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\n\r\n`), body]));
+      });
+    });
+    await listen(server);
+    t.after(() => { server.close(); });
+    let finish;
+    let ended = false;
+    const verified = t.mock.method(crypto.subtle, "verify", () => {
+      stop.abort(reason);
+      return new Promise((resolve) => {
+        finish = () => { ended = true; resolve(verifies); };
+        const timer = setTimeout(finish, 3_000); // for a call that waits for it all the same
+        t.after(() => { clearTimeout(timer); });
+      });
+    });
+    await assert.rejects(verifyGatewaySession({
+      baseUrl: `https://localhost:${server.address().port}/v1`, connectIp: "127.0.0.1", ca: TEST_CERT, timeoutMs: 5_000,
+      jwks: { keys: [await publicJwk(keyPair)] }, signal: stop.signal,
+      policy: { audience: "quill-cloud", imageDigest: "sha256:loopback", imageReference: "localhost/test:session" },
+    }), (error) => error === reason);
+    await closed;
+    assert.deepEqual([verified.mock.callCount(), ended], [1, false]);
+    // Only now does the check end. If its failure went unheard, it would end the run.
+    finish();
+    await new Promise(setImmediate);
   });
 }
 
@@ -332,6 +383,37 @@ test("a connection that is reset while the key set is fetched is refused, and no
     baseUrl: `https://localhost:${relay.address().port}/v1`, connectIp: "127.0.0.1", ca: TEST_CERT, timeoutMs: 5_000,
     policy: { audience: "quill-cloud", imageDigest: "sha256:loopback", imageReference: "localhost/test:session" },
   }), { name: "AttestationVerificationError", message: /TLS socket ended or closed/ });
+});
+
+test("an abort closes a verified connection while the answer to its request is awaited", { timeout: 10_000 }, async (t) => {
+  const keyPair = await genKeypair();
+  const jwks = { keys: [await publicJwk(keyPair)] };
+  const certSha = createHash("sha256").update(pemToDer(TEST_CERT)).digest("hex");
+  const imageDigest = `sha256:${"a".repeat(64)}`;
+  const stop = new AbortController();
+  const reason = new Error("unit: enough");
+  let closed;
+  const server = createHttpsServer({ key: TEST_KEY, cert: TEST_CERT, minVersion: "TLSv1.3" }, async ({ method, socket, url }, response) => {
+    if (method === "POST") {
+      closed = new Promise((resolve) => { socket.once("close", resolve); });
+      stop.abort(reason);
+      const timer = setTimeout(() => { response.end("late"); }, 3_000); // for a request that goes on all the same
+      t.after(() => { clearTimeout(timer); });
+      return;
+    }
+    const nonce = new URL(url, "https://localhost").searchParams.get("nonce");
+    const exporter = socket.exportKeyingMaterial(EXPORTER_LENGTH, EXPORTER_LABEL);
+    const token = await makeAttestationBody(keyPair, { certSha, imageDigest, exporter, nonce });
+    response.writeHead(200, { "content-length": token.length }).end(token);
+  });
+  await listen(server);
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const init = { method: "POST", headers: {}, body: "{}", signal: stop.signal };
+  const policy = { audience: "quill-cloud", imageDigest, imageReference: "localhost/test:session" };
+  const verify = (options) => verifyGatewaySession({ ...options, jwks, ca: TEST_CERT, connectIp: "127.0.0.1" });
+  await assert.rejects(verifiedInference(`https://localhost:${server.address().port}/v1/batches`, init, policy, verify),
+    (error) => error.name === "AbortError" && error.cause === reason);
+  await closed;
 });
 
 test("an abort does not wait for a verification that does not listen to it, and closes its late session", async () => {

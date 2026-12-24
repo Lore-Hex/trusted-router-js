@@ -118,7 +118,7 @@ export async function verifyGatewaySession({
       nonceHex,
       timeoutMs,
     }), signal);
-    const attestation = await verifyGatewayAttestation(document, {
+    const checking = verifyGatewayAttestation(document, {
       policy,
       nonceHex,
       tlsCertDer: leafDer,
@@ -127,6 +127,8 @@ export async function verifyGatewaySession({
       jwksUrl,
       signal,
     });
+    // The signal ends its fetch of the key set. Its cryptography takes no signal, so the wait for that ends here.
+    const attestation = await unlessAborted(checking, signal);
     await unlessAborted(assertSocketPinnable(socket, socketState), signal);
     const session = { attestation, socket, exporter, leafDer };
     sessionMeta.set(session, {

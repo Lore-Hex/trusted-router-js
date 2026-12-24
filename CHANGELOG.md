@@ -39,6 +39,8 @@ orders, and complete results only. The README has the whole list.
 
 - A connection that is reset while `verifyGatewaySession()` fetches the key set now
   rejects the promise. The error went unheard before, which ended the process.
+- An unsuccessful answer to the fetch of the key set is given back at once. Its
+  body used to stay open, unread.
 
 ### Internal
 
