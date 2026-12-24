@@ -640,7 +640,7 @@ test("key set: a fetch of the caller's is enough where there is no global Respon
   });
   for (const name of ["Response", "Blob"]) {
     const own = Object.getOwnPropertyDescriptor(globalThis, name);
-    t.after(() => Object.defineProperty(globalThis, name, own));
+    if (own) t.after(() => Object.defineProperty(globalThis, name, own)); // `node --no-experimental-fetch` has no Response
     delete globalThis[name];
   }
   for (const signal of [null, new AbortController().signal]) {
