@@ -1,0 +1,35 @@
+{
+  "name": "trustedrouter",
+  "version": "0.14.0",
+  "description": "CLI alias for @lore-hex/trusted-router",
+  "type": "module",
+  "bin": {
+    "trustedrouter": "./bin/trustedrouter.js"
+  },
+  "files": [
+    "bin",
+    "README.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "@lore-hex/trusted-router": "0.14.0"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "Apache-2.0",
+  "author": "Lore Hex",
+  "homepage": "https://trustedrouter.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lore-Hex/trusted-router-js.git",
+    "directory": "packages/trustedrouter"
+  },
+  "bugs": {
+    "url": "https://github.com/Lore-Hex/trusted-router-js/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
+}

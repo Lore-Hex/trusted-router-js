@@ -19,8 +19,10 @@ import {
   fetchAttestationAgain,
   verifyGatewaySession,
 } from "../session.js";
+import { defaultLoginDependencies, runLogin } from "./login.js";
 
 import type { ChatCompletion, ChatRequest, TrustedRouterOptions } from "../index.js";
+import type { LoginDependencies } from "./login.js";
 
 interface CliInput extends AsyncIterable<string | Uint8Array> {
   isTTY?: boolean;
@@ -28,6 +30,7 @@ interface CliInput extends AsyncIterable<string | Uint8Array> {
 
 interface CliOutput {
   write(chunk: string): unknown;
+  isTTY?: boolean;
 }
 
 type CliClient = Pick<TrustedRouter,
@@ -48,8 +51,10 @@ interface CliOptions {
   stdout?: CliOutput;
   stderr?: CliOutput;
   env?: NodeJS.ProcessEnv;
+  cwd?: string;
+  platform?: NodeJS.Platform;
   signal?: AbortSignal | null;
-  dependencies?: Partial<CliDependencies>;
+  dependencies?: Partial<CliDependencies & LoginDependencies>;
 }
 
 interface CommandContext {
@@ -77,6 +82,7 @@ export const EXIT_AUTH = 3;
 const MAX_STDIN_BYTES = 8 * 1024 * 1024;
 const GLOBAL_OPTIONS = new Set(["help", "json", "retries", "version"]);
 const COMMAND_OPTIONS: Readonly<Record<string, ReadonlySet<string> | undefined>> = Object.freeze({
+  login: new Set(["name", "no-wait", "wait"]),
   chat: new Set(["max-tokens", "model", "stream"]),
   models: new Set<string>(),
   providers: new Set<string>(),
@@ -91,6 +97,7 @@ Usage:
   trustedrouter [--json] [--retries N] <command> [options]
 
 Commands:
+  login                Sign in to get an API key and write it to .env.
   chat [PROMPT|-]       Run a chat completion. Reads stdin when omitted or '-'.
   models               List the model catalog.
   providers            List providers.
@@ -100,7 +107,7 @@ Commands:
 
 Global options:
   --json               Emit compact, machine-readable JSON.
-  --retries N          Retry count for 429/5xx responses (default: 2).
+  --retries N          Retry count for 429/5xx responses (default: 2; not used by login).
   -h, --help           Show help.
   -V, --version        Show the CLI version.
 
@@ -114,6 +121,20 @@ Exit codes:
 `;
 
 const COMMAND_HELP: Readonly<Record<string, string | undefined>> = Object.freeze({
+  login: `Usage: trustedrouter login [options]
+       npx -y @lore-hex/trusted-router@latest login [options]
+
+Sign in to get an API key and append TRUSTEDROUTER_API_KEY to .env.local
+(if present) or .env. In a terminal it opens the link if it can and waits.
+In CI and for coding agents it prints the link and exits; run the same
+command again after approval.
+
+Options:
+  --name NAME           Agent or client name shown on the approval page.
+  --wait                Wait for approval even outside a terminal.
+  --no-wait             Exit after showing the link without waiting.
+  --json                Emit JSON on stdout (two lines when waiting).
+`,
   chat: `Usage: trustedrouter chat [PROMPT|-] [options]
 
 Runs one chat completion. With no PROMPT, piped stdin is read. Use '-' to read
@@ -184,6 +205,9 @@ function parseCliArgs(argv: string[]) {
         verify: { type: "boolean" },
         session: { type: "boolean" },
         "connect-ip": { type: "string" },
+        name: { type: "string" },
+        wait: { type: "boolean" },
+        "no-wait": { type: "boolean" },
       },
     });
   } catch (error) {
@@ -215,6 +239,19 @@ function validateCommandOptions(command: string, values: CliValues) {
   for (const name of Object.keys(values)) {
     if (!GLOBAL_OPTIONS.has(name) && !allowed.has(name)) {
       throw new CliUsageError(`--${name} is not valid for ${command}`);
+    }
+  }
+  if (command === "login") {
+    if (values.wait && values["no-wait"]) {
+      throw new CliUsageError("cannot combine --wait and --no-wait");
+    }
+    if (values.name !== undefined) {
+      const name = String(values.name).trim();
+      if (!name) throw new CliUsageError("--name cannot be empty");
+      if (/[\u0000-\u001f\u007f-\u009f]/.test(name)) {
+        throw new CliUsageError("--name cannot contain control characters");
+      }
+      values.name = name;
     }
   }
   if (command === "attest" && values["connect-ip"] !== undefined) {
@@ -537,12 +574,28 @@ export async function runCli(argv: string[] = [], {
   stdout = process.stdout,
   stderr = process.stderr,
   env = process.env,
+  cwd,
+  platform,
   signal = null,
   dependencies: dependencyOverrides = {},
 }: CliOptions = {}) {
   const optionTerminator = argv.indexOf("--");
   const optionTokens = optionTerminator === -1 ? argv : argv.slice(0, optionTerminator);
   const jsonRequested = optionTokens.includes("--json");
+  const invokeLogin = (json: boolean, name: string | null, wait: boolean | null) =>
+    runLogin({
+      env,
+      cwd: cwd ?? process.cwd(),
+      platform: platform ?? process.platform,
+      stdin,
+      stdout,
+      signal,
+      dependencies: { ...defaultLoginDependencies(), ...dependencyOverrides },
+      json,
+      name,
+      wait,
+      stableJson,
+    });
   try {
     const parsed = parseCliArgs(argv);
     const { command, operands, values } = parsed;
@@ -560,10 +613,26 @@ export async function runCli(argv: string[] = [], {
       }
       return EXIT_SUCCESS;
     }
-    if (command === null) throw new CliUsageError("a command is required");
+    if (command === null) {
+      if (argv.length === 0) {
+        if (apiKeyFromEnvironment(env)) {
+          write(stdout, HELP);
+          return EXIT_SUCCESS;
+        }
+        return await invokeLogin(false, null, null);
+      }
+      throw new CliUsageError("a command is required");
+    }
     validateCommandOptions(command, values);
     if (command !== "chat" && operands.length > 0) {
       throw new CliUsageError(`${command} does not accept positional arguments`);
+    }
+    if (command === "login") {
+      return await invokeLogin(
+        values.json === true,
+        values.name ?? null,
+        values["no-wait"] ? false : values.wait ? true : null,
+      );
     }
     await runCommand(parsed, {
       dependencies: { ...defaultDependencies(), ...dependencyOverrides },
