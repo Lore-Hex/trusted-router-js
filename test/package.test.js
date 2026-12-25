@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -22,7 +22,7 @@ function npmEnvironment(cacheDir) {
 test("package manifest is configured for a public Apache-2.0 npm release", async () => {
   const pkg = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
   assert.equal(pkg.name, "@lore-hex/trusted-router");
-  assert.equal(pkg.version, "0.13.1");
+  assert.equal(pkg.version, "0.14.0");
   assert.equal(pkg.license, "Apache-2.0");
   assert.equal(Object.hasOwn(pkg, "dependencies"), false);
   // What the check of the sealing key needs is installed by whoever seals.
@@ -81,7 +81,7 @@ test("the packaged bin entrypoint resolves and reports the package version", asy
     [path.join(root, "dist/cli.js"), "--version"],
     { cwd: root },
   );
-  assert.equal(stdout, "trustedrouter 0.13.1\n");
+  assert.equal(stdout, "trustedrouter 0.14.0\n");
   assert.equal(stderr, "");
 });
 
@@ -107,7 +107,7 @@ test("npm exec infers the single trustedrouter bin from a packed package", async
         env: npmEnvironment(cacheDir),
       },
     );
-    assert.equal(stdout, "trustedrouter 0.13.1\n");
+    assert.equal(stdout, "trustedrouter 0.14.0\n");
     assert.equal(stderr, "");
   } finally {
     await rm(tempDir, { force: true, recursive: true });
@@ -184,7 +184,7 @@ test("packed consumer resolves declarations to shipped source and tree-shakes VE
       }
     }
     const { stdout: metadata } = await execFileAsync(process.execPath, ["--input-type=module", "-e", 'import pkg from "@lore-hex/trusted-router/package.json" with { type: "json" }; console.log(pkg.version)'], { cwd: tempDir });
-    assert.equal(metadata.trim(), "0.13.1");
+    assert.equal(metadata.trim(), "0.14.0");
 
     const { build } = await import("esbuild");
     const bundle = async () => build({ entryPoints: [path.join(tempDir, "consumer.ts")], bundle: true, platform: "browser", format: "esm", write: false, metafile: true });
@@ -210,6 +210,60 @@ export const outcome = new TrustedRouter({ telemetry: false }).batches.open("ord
     const unshaken = await bundle();
     assert.match(unshaken.outputFiles[0].text, /function userAgent\(/);
     assert.match(unshaken.outputFiles[0].text, /TELEMETRY_/);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("packages/trustedrouter alias package matches main version, exact dependency, and forwards CLI", async () => {
+  const mainPkg = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
+  const aliasRoot = path.join(root, "packages", "trustedrouter");
+  const aliasPkg = JSON.parse(await readFile(path.join(aliasRoot, "package.json"), "utf8"));
+
+  assert.equal(aliasPkg.name, "trustedrouter");
+  assert.equal(aliasPkg.version, mainPkg.version);
+  assert.equal(aliasPkg.license, "Apache-2.0");
+  assert.deepEqual(aliasPkg.dependencies, {
+    "@lore-hex/trusted-router": mainPkg.version,
+  });
+  assert.equal(typeof aliasPkg.bin?.trustedrouter, "string");
+  assert.ok(aliasPkg.files.includes("bin"));
+  assert.ok(aliasPkg.files.includes("README.md"));
+  assert.ok(aliasPkg.files.includes("LICENSE"));
+
+  assert.equal(
+    await readFile(path.join(aliasRoot, "LICENSE"), "utf8"),
+    await readFile(path.join(root, "LICENSE"), "utf8"),
+  );
+  assert.match(await readFile(path.join(aliasRoot, "README.md"), "utf8"), /@lore-hex\/trusted-router/);
+  assert.doesNotMatch(
+    await readFile(path.join(root, "README.md"), "utf8"),
+    /\bnpx\s+(?:-y\s+|--yes\s+)?trustedrouter\b/,
+  );
+
+  const binPath = path.resolve(aliasRoot, aliasPkg.bin.trustedrouter);
+  if (process.platform !== "win32") {
+    assert.equal((await stat(binPath)).mode & 0o111, 0o111);
+  }
+
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "trusted-router-alias-"));
+  try {
+    const scopeDir = path.join(tempDir, "node_modules", "@lore-hex");
+    await mkdir(scopeDir, { recursive: true });
+    await symlink(root, path.join(scopeDir, "trusted-router"), "dir");
+    const aliasBinCopyDir = path.join(tempDir, "node_modules", "trustedrouter", "bin");
+    await mkdir(aliasBinCopyDir, { recursive: true });
+    const aliasBinCopy = path.join(aliasBinCopyDir, "trustedrouter.js");
+    await writeFile(aliasBinCopy, await readFile(binPath, "utf8"), "utf8");
+    await chmod(aliasBinCopy, 0o755);
+    await writeFile(path.join(aliasBinCopyDir, "..", "package.json"), JSON.stringify(aliasPkg));
+    const { stdout, stderr } = await execFileAsync(
+      process.execPath,
+      [aliasBinCopy, "--version"],
+      { cwd: tempDir },
+    );
+    assert.equal(stdout, `trustedrouter ${mainPkg.version}\n`);
+    assert.equal(stderr, "");
   } finally {
     await rm(tempDir, { recursive: true, force: true });
   }
