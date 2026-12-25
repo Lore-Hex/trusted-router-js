@@ -77,6 +77,7 @@ test("mutation gate: an option that is not understood is an error", () => {
   assert.throws(() => parseArguments(["--shard=1/2", "--shard=2/2"]), /Given twice: --shard/);
   assert.throws(() => parseArguments(["--jobs=2", "--jobs=2"]), /Given twice: --jobs/);
   assert.equal(parseArguments(["--among=547"]).among, 547);
+  assert.throws(() => parseArguments(["--among=547", "--jobs=2"]), /not for a parallel run/);
   for (const arg of ["--shard=0/3", "--shard=4/3", "--shard=1", "--shard=1/0", "--jobs=0", "--jobs=x", "--among=0", "--other"]) {
     assert.throws(() => parseArguments([arg]), /Not an option/);
   }
@@ -120,9 +121,13 @@ function withFolders(check) {
   const directory = mkdtempSync(join(tmpdir(), "tr-mutation-gate-"));
   try {
     const [packages, none] = ["packages", "none"].map((name) => ({ NODE_PATH: "", SIGSTORE_PACKAGES: join(directory, name) }));
-    const verify = join(packages.SIGSTORE_PACKAGES, "node_modules/@sigstore/verify");
-    mkdirSync(verify, { recursive: true });
-    writeFileSync(join(verify, "index.js"), "");
+    // Where they are not, one that cannot be loaded hides any in a folder above.
+    for (const [folder, exported] of [[packages, "./index.js"], [none, {}]]) {
+      const verify = join(folder.SIGSTORE_PACKAGES, "node_modules/@sigstore/verify");
+      mkdirSync(verify, { recursive: true });
+      writeFileSync(join(verify, "index.js"), "");
+      writeFileSync(join(verify, "package.json"), JSON.stringify({ name: "@sigstore/verify", exports: exported }));
+    }
     // It runs nothing: the number is wrong in both.
     const found = (folder) => runAll(["--among=9", "sealed-custody: the signer"], folder).stderr;
     assert.match(found(packages), /This copy has 1 of the 9 mutations/);

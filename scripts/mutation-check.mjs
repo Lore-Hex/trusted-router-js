@@ -182,6 +182,8 @@ export function parseArguments(args) {
     else if (arg.startsWith("--")) throw new Error(`Not an option of this runner: ${arg}`);
     else options.only.push(arg);
   }
+  // What a parallel run tells its own processes, each of which is one.
+  if (options.among !== undefined && options.jobs !== 1) throw new Error("--among is not for a parallel run");
   return options;
 }
 
