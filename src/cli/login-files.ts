@@ -226,7 +226,9 @@ function appendOrCreateLine(
   const added = Buffer.from(`${eol}${line}${eol}`);
   withSingleLinkFd(target, fs.constants.O_WRONLY | fs.constants.O_APPEND, label, (fd) => {
     if (fs.writeSync(fd, added) < added.length)
-      throw new Error(`the disk is full; remove the unfinished last line of ${label}`);
+      throw new Error(
+        `the disk is full; look at the last line of ${label} and remove it if it is unfinished`,
+      );
   });
 }
 

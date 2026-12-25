@@ -557,7 +557,7 @@ test("a full disk leaves no new file, and names the unfinished line in an existi
 
     writeFileSync(envFile, "OLD=value\n");
     fs.writeSync = (fd, data) => writeSync(fd, data.subarray(0, -8));
-    assert.throws(save, /the disk is full; remove the unfinished last line of \.env/);
+    assert.throws(save, /look at the last line of \.env and remove it if it is unfinished/);
     assert.match(fs.readFileSync(envFile, "utf8"), /^OLD=value\n\nTRUSTEDROUTER_API_KEY=/);
   } finally {
     Object.assign(fs, { writeFileSync, writeSync });
