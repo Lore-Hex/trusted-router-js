@@ -547,7 +547,7 @@ Send `Connection: close` (or otherwise avoid connection reuse) between
 retries — a kept-alive connection pins every retry to the same instance and
 the loop never converges.
 
-## Encrypted batches (preview)
+## Encrypted batches
 
 `client.batches` sends many requests as one job, for the gateway's four batch
 endpoints: `/v1/chat/completions`, `/v1/responses`, `/v1/messages` and
