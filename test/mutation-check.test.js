@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -20,10 +20,10 @@ for (const scenario of ["stale", "surviving", "killed", "endless", "compile erro
       const uses = 'import assert from "node:assert/strict"; import test from "node:test"; import { guarded } from "../dist/guard.js"; ';
       const programs = new Map([
         ["killed", `${uses}test("guard", () => assert.equal(guarded, true));`],
-        // The timer stays, so no version of Node ends this by itself.
         // The test program dies: no test noticed the mutation.
         ["crash", `${uses}test("guard", async () => { if (!guarded) { process.kill(process.pid, "SIGKILL"); await new Promise(() => { setInterval(() => {}, 1_000); }); } });`],
         ["early exit", `${uses}test("guard", () => { if (!guarded) process.exit(3); });`],
+        // The timer stays, so no version of Node ends this by itself.
         ["endless", `${uses}test("guard", async () => { if (!guarded) await new Promise(() => { setInterval(() => {}, 1_000); }); });`],
       ]);
       writeFileSync(join(directory, "test/guard.test.js"), programs.get(scenario) ?? 'import test from "node:test"; test("guard", () => {});');
@@ -54,7 +54,7 @@ test("mutation gate: a name that no mutation has is an error", () => {
   }
 });
 
-const { allSucceeded, parseArguments, processShards, select } = await import(runner);
+const { allSucceeded, copyTree, isWithin, parseArguments, processShards, select } = await import(runner);
 
 test("mutation gate: the shards run every mutation once, split among processes or not", () => {
   const items = Array.from({ length: 101 }, (_, at) => at);
@@ -101,10 +101,11 @@ function runAll(args, env = {}) {
 }
 
 test("mutation gate: the processes of a run share out its mutations", () => {
+  // Never one process alone here: it would mutate the checkout that the other test files run in.
   const killed = (stdout) => [...stdout.matchAll(/^KILLED: (.+)$/gm)].map((match) => match[1]).sort();
-  const alone = runAll(["telemetry c"]);
-  assert.equal(alone.status, 0, alone.stderr);
-  const names = killed(alone.stdout);
+  const two = runAll(["--jobs=2", "telemetry c"]);
+  assert.equal(two.status, 0, two.stdout + two.stderr);
+  const names = killed(two.stdout);
   assert.ok(names.length > 1 && names.length < 8, String(names));
   // More processes than mutations: none is left with nothing to do, which would fail the run.
   const together = runAll(["--jobs=8", "telemetry c"]);
@@ -126,4 +127,23 @@ test("mutation gate: a run that has no mutation, or would copy itself, fails", (
   } finally {
     rmSync(inside, { recursive: true, force: true });
   }
+});
+
+test("mutation gate: a tree with a symbolic link in it is not copied", () => {
+  const directory = mkdtempSync(join(tmpdir(), "tr-mutation-gate-"));
+  try {
+    mkdirSync(join(directory, "src/deep"), { recursive: true });
+    writeFileSync(join(directory, "src/deep/file"), "text");
+    copyTree(join(directory, "src"), join(directory, "copy"));
+    assert.equal(readFileSync(join(directory, "copy/deep/file"), "utf8"), "text");
+    symlinkSync(join(directory, "src/deep/file"), join(directory, "src/deep/link"));
+    assert.throws(() => copyTree(join(directory, "src"), join(directory, "again")), /A symbolic link/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("mutation gate: a directory is within another by its path, not by its first letters", () => {
+  for (const inside of ["/tree", "/tree/a", "/tree/..tmp", "/tree/..tmp/a"]) assert.equal(isWithin("/tree", inside), true, inside);
+  for (const outside of ["/", "/tree2", "/tmp/a", "/other/tree"]) assert.equal(isWithin("/tree", outside), false, outside);
 });

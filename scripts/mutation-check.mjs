@@ -5,11 +5,11 @@
 // --shard=I/N runs the chosen mutations whose index is I-1 modulo N, so the shards
 // 1/N to N/N run each of them once. --jobs=J splits a shard among J processes, each
 // in a copy of the tree, so that no two mutations ever share files.
-import { cpSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join, resolve, relative } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { buildSync } from "esbuild";
 import { sealedMutations } from "./sealed-mutations.mjs";
@@ -142,9 +142,9 @@ export function checkSourceMutation(c, limitMs = 20_000) {
     compile(c.file);
     // Parse a stable format instead of Node's version/terminal-dependent default.
     const run = spawnSync(process.execPath, ["--test", "--test-reporter=tap", `--test-timeout=${limitMs}`, "--test-force-exit", `--test-name-pattern=${c.pattern}`, c.test], { encoding: "utf8" });
-    // A test program that dies (a signal, an exit before its tests report) is itself reported as "not ok", under
-    // its file's name. Only a test that failed shows the mutation was noticed, or one that never ended: Node 22
-    // reports that under the file's name too.
+    // Only a test that failed shows the mutation was noticed; one that did still counts if the program died later. A
+    // test program that dies before any test fails (a signal, an early exit) is reported as "not ok" too, under its
+    // file's name. Node 22 also reports a test that never ended that way, with a failure type of its own.
     const failures = [...run.stdout.matchAll(/^not ok \d+ - (.+)\n((?:  .*\n)*)/gm)]
       .filter(([, name, detail]) => resolve(name) !== resolve(c.test) || /^  failureType: 'testTimeoutFailure'$/m.test(detail))
       .map((m) => m[1]);
@@ -200,7 +200,8 @@ function runLintCase([name, source, rule]) {
   try {
     writeFileSync(`${mutantDir}/lint.ts`, source);
     const run = spawnSync("npm", ["run", "lint"], { encoding: "utf8" });
-    const killed = run.status !== 0 && run.stdout.includes(rule);
+    // ESLint ends with 1 when it found something wrong, and otherwise when it did not finish.
+    const killed = run.status === 1 && run.stdout.includes(rule);
     console.log(`${killed ? "KILLED" : "SURVIVED"}: ${name}`);
     return { name, killed };
   } finally { rmSync(mutantDir, { recursive: true, force: true }); }
@@ -225,17 +226,30 @@ function main(options) {
   if (report.length === 0 || report.some((r) => !r.killed)) process.exitCode = 1;
 }
 
+export function isWithin(directory, inside) {
+  const path = relative(directory, inside);
+  return path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path);
+}
+
+// A copied symbolic link names the original, which a mutation would then write to. cpSync's `dereference` leaves the
+// links inside a folder as they are, and this repository has none.
+export function copyTree(entry, to) {
+  cpSync(entry, to, { recursive: true, filter(source) {
+    if (lstatSync(source).isSymbolicLink()) throw new Error(`A symbolic link, which a copy would share: ${source}`);
+    return true;
+  } });
+}
+
 // Each process gets a copy of everything but the packages, which it only reads.
 async function inParallel(options) {
   const { only, shard, jobs } = options;
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "tr-mutations-")));
   try {
-    if (!relative(realpathSync("."), directory).startsWith("..")) throw new Error(`The temporary directory is in the tree to copy: ${directory}`);
+    if (isWithin(realpathSync("."), directory)) throw new Error(`The temporary directory is in the tree to copy: ${directory}`);
     const codes = await Promise.all(processShards(shard, jobs, chosen(options).mutations.length).map(([index, total]) => {
       const copy = join(directory, String(index));
       for (const entry of readdirSync(".")) {
-        // A copied symbolic link would name the original, which the mutations would then write to.
-        if (entry !== "node_modules" && entry !== ".git") cpSync(entry, join(copy, entry), { recursive: true, dereference: true });
+        if (entry !== "node_modules" && entry !== ".git") copyTree(entry, join(copy, entry));
       }
       symlinkSync(resolve("node_modules"), join(copy, "node_modules"));
       const child = spawn(process.execPath, ["scripts/mutation-check.mjs", `--shard=${index}/${total}`, ...only], { cwd: copy, stdio: "inherit" });
