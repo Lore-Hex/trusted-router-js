@@ -143,9 +143,11 @@ export function checkSourceMutation(c, limitMs = 20_000) {
     // Parse a stable format instead of Node's version/terminal-dependent default.
     const run = spawnSync(process.execPath, ["--test", "--test-reporter=tap", `--test-timeout=${limitMs}`, "--test-force-exit", `--test-name-pattern=${c.pattern}`, c.test], { encoding: "utf8" });
     // A test program that dies (a signal, an exit before its tests report) is itself reported as "not ok", under
-    // its file's name. Only a test that failed shows the mutation was noticed.
-    const failures = [...run.stdout.matchAll(/^not ok \d+ - (.+)$/gm)].map((m) => m[1])
-      .filter((name) => resolve(name) !== resolve(c.test));
+    // its file's name. Only a test that failed shows the mutation was noticed, or one that never ended: Node 22
+    // reports that under the file's name too.
+    const failures = [...run.stdout.matchAll(/^not ok \d+ - (.+)\n((?:  .*\n)*)/gm)]
+      .filter(([, name, detail]) => resolve(name) !== resolve(c.test) || /^  failureType: 'testTimeoutFailure'$/m.test(detail))
+      .map((m) => m[1]);
     const killed = run.status !== 0 && run.signal === null && failures.length > 0;
     const result = { name: c.name, file: c.file, killed, failures };
     console.log(`${killed ? "KILLED" : "SURVIVED"}: ${c.name}`);
