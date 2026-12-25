@@ -55,6 +55,12 @@ test("verified requests keep the verified transport", () => {
   assert.equal(needsVerifiedInference(base, { model: "other/verified" }), false);
 });
 
+test("a trusted floor is accepted and keeps the verified transport", () => {
+  const provider = new ProviderPreferences({ minPrivacy: "trusted", dataCollection: "deny" });
+  assert.deepEqual({ ...provider }, { min_privacy: "trusted", data_collection: "deny" });
+  assert.ok(needsVerifiedInference("https://api.trustedrouter.com/v1", { provider }));
+});
+
 test("exports stable routing and orchestration aliases", () => {
   assert.equal(ZDR_MODEL, "trustedrouter/zdr");
   assert.equal(E2E_MODEL, "trustedrouter/e2e");
