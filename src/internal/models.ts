@@ -12,7 +12,7 @@ import type { ModelListOptions, ProviderPreferencesOptions } from "../index.js";
 // test/parity-contract.test.js pins this constant to it so they cannot drift
 // again (a runtime read of package.json would drag Node built-ins into the
 // browser-safe root import, so the test is the enforcement point).
-export const VERSION = "0.13.0";
+export const VERSION = "0.13.1";
 export const DEFAULT_API_BASE_URL = "https://api.trustedrouter.com/v1";
 export const DEFAULT_CONTROL_BASE_URL = "https://trustedrouter.com/v1";
 export const DEFAULT_TRUST_RELEASE_URL =
@@ -109,7 +109,7 @@ export class ProviderPreferences {
     if (dataCollection !== null && !["allow", "deny"].includes(String(dataCollection).toLowerCase())) {
       throw new TypeError("dataCollection must be allow or deny");
     }
-    if (minPrivacy !== null && !["any", "no_store", "zdr", "verified", "confidential", "e2e", "e2ee"].includes(String(minPrivacy).toLowerCase())) {
+    if (minPrivacy !== null && !["any", "no_store", "zdr", "verified", "trusted", "confidential", "e2e", "e2ee"].includes(String(minPrivacy).toLowerCase())) {
       throw new TypeError("unsupported minPrivacy");
     }
     if (jurisdiction !== null && String(jurisdiction).toLowerCase() !== "us") {

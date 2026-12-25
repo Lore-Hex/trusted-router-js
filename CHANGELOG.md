@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.1
+
+- `new ProviderPreferences({ minPrivacy: "trusted" })` is accepted. It asks for the providers
+  on TrustedRouter's Trusted list, and uses the verified connection as `"verified"` does.
+
 ## 0.13.0
 
 ### Added
