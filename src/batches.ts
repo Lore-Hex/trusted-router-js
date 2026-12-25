@@ -24,7 +24,7 @@
  * days from the signed summary's `endedAt`, or 25 for a Pool order.
  *
  * An **unsealed** batch (`createUnsealed`) is encrypted at rest with the cloud's
- * key service, as today's API has it. A batch says which it is in its `sealed`
+ * key service, as the plain batch API has it. A batch says which it is in its `sealed`
  * member.
  */
 import type { TrustedRouter } from "./client.js";
