@@ -5,11 +5,11 @@
 // --shard=I/N runs the chosen mutations whose index is I-1 modulo N, so the shards
 // 1/N to N/N run each of them once. --jobs=J splits a shard among J processes, each
 // in a copy of the tree, so that no two mutations ever share files.
-import { cpSync, readFileSync, writeFileSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { cpSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import { buildSync } from "esbuild";
 import { sealedMutations } from "./sealed-mutations.mjs";
@@ -142,9 +142,11 @@ export function checkSourceMutation(c, limitMs = 20_000) {
     compile(c.file);
     // Parse a stable format instead of Node's version/terminal-dependent default.
     const run = spawnSync(process.execPath, ["--test", "--test-reporter=tap", `--test-timeout=${limitMs}`, "--test-force-exit", `--test-name-pattern=${c.pattern}`, c.test], { encoding: "utf8" });
-    const failed = /\nnot ok /m.test(run.stdout);
-    const killed = run.status !== 0 && failed;
-    const failures = [...run.stdout.matchAll(/^not ok \d+ - (.+)$/gm)].map((m) => m[1]);
+    // A test program that dies (a signal, an exit before its tests report) is itself reported as "not ok", under
+    // its file's name. Only a test that failed shows the mutation was noticed.
+    const failures = [...run.stdout.matchAll(/^not ok \d+ - (.+)$/gm)].map((m) => m[1])
+      .filter((name) => resolve(name) !== resolve(c.test));
+    const killed = run.status !== 0 && run.signal === null && failures.length > 0;
     const result = { name: c.name, file: c.file, killed, failures };
     console.log(`${killed ? "KILLED" : "SURVIVED"}: ${c.name}`);
     if (!killed) throw new Error(`SURVIVED: ${c.name}\n${run.stdout.slice(-1200)}\n${run.stderr}`);
@@ -162,7 +164,11 @@ const lintCases = [
 
 export function parseArguments(args) {
   const options = { only: [], shard: [1, 1], jobs: 1 };
+  const seen = new Set();
   for (const arg of args) {
+    const name = arg.startsWith("--") ? arg.split("=", 1)[0] : undefined;
+    if (name && seen.has(name)) throw new Error(`Given twice: ${name}`);
+    seen.add(name);
     const shard = /^--shard=([1-9]\d*)\/([1-9]\d*)$/.exec(arg);
     const jobs = /^--jobs=([1-9]\d?)$/.exec(arg);
     if (shard && Number(shard[1]) <= Number(shard[2])) options.shard = [Number(shard[1]), Number(shard[2])];
@@ -177,6 +183,16 @@ export function select(items, [index, total]) {
   return items.filter((_, at) => at % total === index - 1);
 }
 
+// The shard each process runs, so that together they run this one. No process without a mutation: it would fail.
+export function processShards([index, total], jobs, mutations) {
+  const count = Math.min(jobs, mutations);
+  return Array.from({ length: count }, (_, job) => [index + job * total, total * count]);
+}
+
+export function allSucceeded(codes) {
+  return codes.length > 0 && codes.every((code) => code === 0);
+}
+
 function runLintCase([name, source, rule]) {
   const mutantDir = mkdtempSync("src/mutation-");
   try {
@@ -188,34 +204,43 @@ function runLintCase([name, source, rule]) {
   } finally { rmSync(mutantDir, { recursive: true, force: true }); }
 }
 
-function main({ only, shard }) {
-  const chosen = (name) => only.length === 0 || only.some((text) => name.includes(text));
-  const all = [
-    ...cases.map((c) => ({ name: c.name, run: () => checkSourceMutation(c) })),
-    ...lintCases.map((c) => ({ name: c[0], run: () => runLintCase(c) })),
-  ].filter(({ name }) => chosen(name));
-  const report = select(all, shard).map(({ run }) => run());
-  if (shard[0] === 1) for (const name of notRun.filter(chosen)) console.log(`NOT RUN, the @sigstore packages are not here: ${name}`);
+function chosen({ only, shard }) {
+  const named = ({ name }) => only.length === 0 || only.some((text) => name.includes(text));
+  return {
+    mutations: select([
+      ...cases.map((c) => ({ name: c.name, run: () => checkSourceMutation(c) })),
+      ...lintCases.map((c) => ({ name: c[0], run: () => runLintCase(c) })),
+    ].filter(named), shard),
+    absent: shard[0] === 1 ? notRun.filter((name) => named({ name })) : [],
+  };
+}
+
+function main(options) {
+  const { mutations, absent } = chosen(options);
+  const report = mutations.map(({ run }) => run());
+  for (const name of absent) console.log(`NOT RUN, the @sigstore packages are not here: ${name}`);
   console.log(`${report.filter((r) => r.killed).length}/${report.length} mutations killed`);
   if (report.length === 0 || report.some((r) => !r.killed)) process.exitCode = 1;
 }
 
 // Each process gets a copy of everything but the packages, which it only reads.
-async function inParallel({ only, shard: [index, total], jobs }) {
-  const directory = mkdtempSync(join(tmpdir(), "tr-mutations-"));
+async function inParallel(options) {
+  const { only, shard, jobs } = options;
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), "tr-mutations-")));
   try {
-    const codes = await Promise.all(Array.from({ length: jobs }, (_, job) => {
-      const copy = join(directory, String(job));
+    if (!relative(realpathSync("."), directory).startsWith("..")) throw new Error(`The temporary directory is in the tree to copy: ${directory}`);
+    const codes = await Promise.all(processShards(shard, jobs, chosen(options).mutations.length).map(([index, total]) => {
+      const copy = join(directory, String(index));
       for (const entry of readdirSync(".")) {
-        if (entry !== "node_modules" && entry !== ".git") cpSync(entry, join(copy, entry), { recursive: true });
+        // A copied symbolic link would name the original, which the mutations would then write to.
+        if (entry !== "node_modules" && entry !== ".git") cpSync(entry, join(copy, entry), { recursive: true, dereference: true });
       }
       symlinkSync(resolve("node_modules"), join(copy, "node_modules"));
-      const part = `--shard=${index + job * total}/${total * jobs}`;
-      const child = spawn(process.execPath, ["scripts/mutation-check.mjs", part, ...only], { cwd: copy, stdio: "inherit" });
+      const child = spawn(process.execPath, ["scripts/mutation-check.mjs", `--shard=${index}/${total}`, ...only], { cwd: copy, stdio: "inherit" });
       return new Promise((done, failed) => { child.on("error", failed); child.on("close", done); });
     }));
-    console.log(`${codes.filter((code) => code === 0).length}/${jobs} processes killed all their mutations`);
-    if (codes.some((code) => code !== 0)) process.exitCode = 1;
+    console.log(`${codes.filter((code) => code === 0).length}/${codes.length} processes killed all their mutations`);
+    if (!allSucceeded(codes)) process.exitCode = 1;
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }
 
