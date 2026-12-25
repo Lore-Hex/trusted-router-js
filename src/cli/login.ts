@@ -30,7 +30,7 @@ export const WAIT_TIMEOUT_MS = 10 * 60 * 1000;
 export const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const MAX_RETRY_AFTER_MS = 60_000;
-const STARTER_MODEL = "trustedrouter/cheap";
+const STARTER_MODEL = "anthropic/claude-haiku-5.5";
 const KEY_RE = /^[A-Za-z0-9._-]+$/;
 const INVALID_LOGIN_MESSAGE =
   "The saved login could not be used. Run the same command again for a new link.";

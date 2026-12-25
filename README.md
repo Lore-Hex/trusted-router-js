@@ -41,7 +41,7 @@ ends; the agent shows you the link and runs the same command again after you
 approve. `--wait` and `--no-wait` choose between the two.
 
 Use the key at `https://api.trustedrouter.com/v1` and start with
-`trustedrouter/cheap`. Change its limit or revoke it at
+`anthropic/claude-haiku-5.5`. Change its limit or revoke it at
 https://trustedrouter.com/console/api-keys.
 
 ## Command-line interface

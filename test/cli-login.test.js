@@ -19,7 +19,7 @@ import { DEFAULT_API_BASE_URL } from "../dist/index.js";
 
 const isWin = process.platform === "win32";
 const skipChmod = isWin ? "chmod permissions are not enforced on Windows" : false;
-const USAGE_LINE = `Use it with the OpenAI-compatible API at ${DEFAULT_API_BASE_URL}. Start with the model trustedrouter/cheap.`;
+const USAGE_LINE = `Use it with the OpenAI-compatible API at ${DEFAULT_API_BASE_URL}. Start with the model anthropic/claude-haiku-5.5.`;
 
 function makeTempEnv() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "tr-login-"));
@@ -1090,7 +1090,7 @@ test("JSON output, --name validation and 60-char limit, URL rules, removed featu
       status: "ready",
       env_file: path.join(tmp.project, ".env"),
       base_url: "https://own.example/v1",
-      model: "trustedrouter/cheap",
+      model: "anthropic/claude-haiku-5.5",
     });
 
     fs.unlinkSync(path.join(tmp.project, ".env"));
