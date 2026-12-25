@@ -262,8 +262,8 @@ test("two-step PKCE login writes per-project pending file, creates .env, never p
     assert.ok(fs.existsSync(tmp.pendingFor(tmp.project2)));
 
     // Approval writes .env (0600), deletes pending file, creates no credentials.json, and never prints key.
-    const secretKey = "sk-tr-v1-secret-99887766";
-    approved.set(challenge, secretKey);
+    const exampleKey = "sk-tr-example";
+    approved.set(challenge, exampleKey);
     const second = await run(["login"], { cwd: tmp.project, env, server });
     assert.equal(second.code, EXIT_SUCCESS);
     assert.equal(second.stdout, `Approved. TRUSTEDROUTER_API_KEY is in .env.\n${USAGE_LINE}\n`);
@@ -273,7 +273,7 @@ test("two-step PKCE login writes per-project pending file, creates .env, never p
     assert.equal(fs.existsSync(path.join(tmp.configDir, "credentials.json")), false);
     assert.equal(
       fs.readFileSync(path.join(tmp.project, ".env"), "utf8"),
-      `TRUSTEDROUTER_API_KEY=${secretKey}\n`,
+      `TRUSTEDROUTER_API_KEY=${exampleKey}\n`,
     );
     if (!isWin) assert.equal(fs.statSync(path.join(tmp.project, ".env")).mode & 0o777, 0o600);
   } finally {
