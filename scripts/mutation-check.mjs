@@ -108,7 +108,7 @@ mutation("telemetry timeout record", "internal/telemetry.ts", '(isRecord(error) 
 
 // The checks of sealed batches have a table of their own. Some of its rows need
 // the optional Sigstore packages, found where their tests find them.
-const notRun = [];
+const notRun = new Set();
 function sigstoreIsHere() {
   const { SIGSTORE_PACKAGES: folder } = process.env;
   try {
@@ -120,8 +120,9 @@ function sigstoreIsHere() {
 }
 const withSigstore = sigstoreIsHere();
 for (const { name, file, before, after, test, pattern, needs } of sealedMutations) {
-  if (needs === "sigstore" && !withSigstore) notRun.push(name);
-  else mutation(name, file, before, after, test, pattern);
+  // It keeps its place in the list: shards on machines with and without the packages divide it alike.
+  if (needs === "sigstore" && !withSigstore) notRun.add(name);
+  mutation(name, file, before, after, test, pattern);
 }
 
 function compile(file) {
@@ -177,6 +178,7 @@ export function parseArguments(args) {
     if (shard && Number(shard[1]) <= Number(shard[2])) options.shard = [Number(shard[1]), Number(shard[2])];
     else if (jobs) options.jobs = Number(jobs[1]);
     else if (among) options.among = Number(among[1]);
+    else if (arg === "--list") options.list = true;
     else if (arg.startsWith("--")) throw new Error(`Not an option of this runner: ${arg}`);
     else options.only.push(arg);
   }
@@ -211,28 +213,28 @@ function runLintCase([name, source, rule]) {
 
 function chosen({ only, shard }) {
   const named = ({ name }) => only.length === 0 || only.some((text) => name.includes(text));
+  const here = ({ name }) => !notRun.has(name);
   const all = [
     ...cases.map((c) => ({ name: c.name, run: () => checkSourceMutation(c) })),
     ...lintCases.map((c) => ({ name: c[0], run: () => runLintCase(c) })),
   ].filter(named);
-  return {
-    among: all.length,
-    mutations: select(all, shard),
-    absent: shard[0] === 1 ? notRun.filter((name) => named({ name })) : [],
-  };
+  const own = select(all, shard);
+  return { own, among: all.filter(here).length, mutations: own.filter(here), absent: own.filter((item) => !here(item)) };
 }
 
 function main(options) {
   const { among, mutations, absent } = chosen(options);
-  // A process of a parallel run shares out the mutations it finds itself. If it finds others than the run that started
-  // it, some would run nowhere: its copy does not see @sigstore packages that are in a folder above the checkout.
+  // A process of a parallel run finds the mutations again, in its copy. One that finds fewer than the run that started
+  // it would leave some out: a copy does not see @sigstore packages that are in a folder above the checkout.
   if (options.among !== undefined && options.among !== among) {
     throw new Error(`This copy has ${among} of the ${options.among} mutations. Use --jobs=1, or install the packages in the checkout.`);
   }
   const report = mutations.map(({ run }) => run());
-  for (const name of absent) console.log(`NOT RUN, the @sigstore packages are not here: ${name}`);
+  for (const { name } of absent) console.log(`NOT RUN, the @sigstore packages are not here: ${name}`);
   console.log(`${report.filter((r) => r.killed).length}/${report.length} mutations killed`);
-  if (report.length === 0 || report.some((r) => !r.killed)) process.exitCode = 1;
+  // A process of a parallel run may have only mutations that do not run here. The whole run may not.
+  const nothing = options.among === undefined ? report.length === 0 : mutations.length + absent.length === 0;
+  if (nothing || report.some((r) => !r.killed)) process.exitCode = 1;
 }
 
 export function isWithin(directory, inside) {
@@ -272,6 +274,7 @@ async function inParallel(options) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const options = parseArguments(process.argv.slice(2));
-  if (options.jobs === 1) main(options);
+  if (options.list) for (const { name } of chosen(options).own) console.log(name);
+  else if (options.jobs === 1) main(options);
   else await inParallel(options);
 }
