@@ -50,3 +50,41 @@ test("mutation gate: a name that no mutation has is an error", () => {
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+const { parseArguments, select } = await import(runner);
+
+test("mutation gate: the shards run every mutation once, split among processes or not", () => {
+  const items = Array.from({ length: 101 }, (_, at) => at);
+  for (const [total, jobs] of [[1, 1], [3, 1], [3, 4], [1, 4]]) {
+    const run = [];
+    for (let index = 1; index <= total; index += 1) {
+      const shard = select(items, [index, total]);
+      const parts = Array.from({ length: jobs }, (_, job) => select(items, [index + job * total, total * jobs])).flat();
+      assert.deepEqual(parts.sort((a, b) => a - b), shard);
+      run.push(...shard);
+    }
+    assert.deepEqual(run.sort((a, b) => a - b), items);
+  }
+});
+
+test("mutation gate: an option that is not understood is an error", () => {
+  assert.deepEqual(parseArguments(["--shard=2/3", "--jobs=4", "a name"]), { only: ["a name"], shard: [2, 3], jobs: 4 });
+  for (const arg of ["--shard=0/3", "--shard=4/3", "--shard=1", "--shard=1/0", "--jobs=0", "--jobs=x", "--other"]) {
+    assert.throws(() => parseArguments([arg]), /Not an option/);
+  }
+});
+
+test("mutation gate: the CI matrix holds every shard", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
+  const total = /test:mutations -- --jobs=4 --shard=\$\{\{ matrix\.shard \}\}\/(\d+)$/m.exec(workflow);
+  const matrix = /shard: \[([\d, ]+)\]/.exec(workflow);
+  assert.deepEqual(matrix[1].split(",").map(Number), Array.from({ length: Number(total[1]) }, (_, at) => at + 1));
+});
+
+test("mutation gate: one process that fails fails them all", () => {
+  // No mutation has this name, so each of the two processes runs none and exits with 1.
+  const root = fileURLToPath(new URL("..", import.meta.url));
+  const result = spawnSync(process.execPath, [fileURLToPath(runner), "--jobs=2", "no such mutation"], { cwd: root, encoding: "utf8" });
+  assert.match(result.stdout, /0\/2 processes killed all their mutations/, result.stderr);
+  assert.equal(result.status, 1);
+});

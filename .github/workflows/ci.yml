@@ -20,11 +20,28 @@ jobs:
       - run: npm run lint
       - run: npm run check
       - run: npm test
-      - run: npm run test:mutations
       # attw runs with its esm-only profile: this package deliberately ships
       # only ESM behind an exports map, so legacy node10 resolution and
       # require()-from-CJS are expected non-goals, not defects.
       - run: npm run lint:package
+
+  mutations:
+    # Each mutation is run once, by one of the shards; test/mutation-check.test.js
+    # holds the matrix to the shard count.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: ".node-version"
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm run test:mutations -- --jobs=4 --shard=${{ matrix.shard }}/3
 
   node22-compatibility:
     runs-on: ubuntu-latest
@@ -43,7 +60,7 @@ jobs:
       - run: npm run build
       - run: npm run check
       - run: npm test
-      # Among these are the rows that the job above reports as not run.
+      # Among these are the rows that the mutations job reports as not run.
       - run: npm run test:mutations -- "sealed-custody:"
 
   sealed-create-vectors:

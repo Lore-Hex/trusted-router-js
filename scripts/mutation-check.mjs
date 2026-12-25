@@ -2,9 +2,13 @@
 // These are runtime regression checks: esbuild permits the old unsafe TS assertions.
 // With arguments, only the mutations whose names hold one of them are run. It is
 // an error when none is run.
-import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+// --shard=I/N runs the chosen mutations whose index is I-1 modulo N, so the shards
+// 1/N to N/N run each of them once. --jobs=J splits a shard among J processes, each
+// in a copy of the tree, so that no two mutations ever share files.
+import { cpSync, readFileSync, writeFileSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { buildSync } from "esbuild";
@@ -151,28 +155,72 @@ export function checkSourceMutation(c, limitMs = 20_000) {
   }
 }
 
-function main(only) {
-  const chosen = (name) => only.length === 0 || only.some((text) => name.includes(text));
-  const report = cases.filter(({ name }) => chosen(name)).map((c) => checkSourceMutation(c));
+const lintCases = [
+  ["lint prototype literal", 'export function regression(key: string) { return ({ linux: "linux" })[key as "linux"]; }\n', "no-restricted-syntax"],
+  ["lint JSON.parse assertion", 'interface SomeType { value: string }\nexport function regression(text: string) { return JSON.parse(text) as SomeType; }\n', "boundaries/no-assert-any"],
+];
+
+export function parseArguments(args) {
+  const options = { only: [], shard: [1, 1], jobs: 1 };
+  for (const arg of args) {
+    const shard = /^--shard=([1-9]\d*)\/([1-9]\d*)$/.exec(arg);
+    const jobs = /^--jobs=([1-9]\d?)$/.exec(arg);
+    if (shard && Number(shard[1]) <= Number(shard[2])) options.shard = [Number(shard[1]), Number(shard[2])];
+    else if (jobs) options.jobs = Number(jobs[1]);
+    else if (arg.startsWith("--")) throw new Error(`Not an option of this runner: ${arg}`);
+    else options.only.push(arg);
+  }
+  return options;
+}
+
+export function select(items, [index, total]) {
+  return items.filter((_, at) => at % total === index - 1);
+}
+
+function runLintCase([name, source, rule]) {
   const mutantDir = mkdtempSync("src/mutation-");
-  const mutantFile = `${mutantDir}/lint.ts`;
   try {
-    for (const [name, source, rule] of [
-      ["lint prototype literal", 'export function regression(key: string) { return ({ linux: "linux" })[key as "linux"]; }\n', "no-restricted-syntax"],
-      ["lint JSON.parse assertion", 'interface SomeType { value: string }\nexport function regression(text: string) { return JSON.parse(text) as SomeType; }\n', "boundaries/no-assert-any"],
-    ].filter(([name]) => chosen(name))) {
-      try {
-        writeFileSync(mutantFile, source);
-        const run = spawnSync("npm", ["run", "lint"], { encoding: "utf8" });
-        const killed = run.status !== 0 && run.stdout.includes(rule);
-        report.push({ name, killed });
-        console.log(`${killed ? "KILLED" : "SURVIVED"}: ${name}`);
-      } finally { rmSync(mutantFile, { force: true }); }
-    }
+    writeFileSync(`${mutantDir}/lint.ts`, source);
+    const run = spawnSync("npm", ["run", "lint"], { encoding: "utf8" });
+    const killed = run.status !== 0 && run.stdout.includes(rule);
+    console.log(`${killed ? "KILLED" : "SURVIVED"}: ${name}`);
+    return { name, killed };
   } finally { rmSync(mutantDir, { recursive: true, force: true }); }
-  for (const name of notRun.filter(chosen)) console.log(`NOT RUN, the @sigstore packages are not here: ${name}`);
+}
+
+function main({ only, shard }) {
+  const chosen = (name) => only.length === 0 || only.some((text) => name.includes(text));
+  const all = [
+    ...cases.map((c) => ({ name: c.name, run: () => checkSourceMutation(c) })),
+    ...lintCases.map((c) => ({ name: c[0], run: () => runLintCase(c) })),
+  ].filter(({ name }) => chosen(name));
+  const report = select(all, shard).map(({ run }) => run());
+  if (shard[0] === 1) for (const name of notRun.filter(chosen)) console.log(`NOT RUN, the @sigstore packages are not here: ${name}`);
   console.log(`${report.filter((r) => r.killed).length}/${report.length} mutations killed`);
   if (report.length === 0 || report.some((r) => !r.killed)) process.exitCode = 1;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) main(process.argv.slice(2));
+// Each process gets a copy of everything but the packages, which it only reads.
+async function inParallel({ only, shard: [index, total], jobs }) {
+  const directory = mkdtempSync(join(tmpdir(), "tr-mutations-"));
+  try {
+    const codes = await Promise.all(Array.from({ length: jobs }, (_, job) => {
+      const copy = join(directory, String(job));
+      for (const entry of readdirSync(".")) {
+        if (entry !== "node_modules" && entry !== ".git") cpSync(entry, join(copy, entry), { recursive: true });
+      }
+      symlinkSync(resolve("node_modules"), join(copy, "node_modules"));
+      const part = `--shard=${index + job * total}/${total * jobs}`;
+      const child = spawn(process.execPath, ["scripts/mutation-check.mjs", part, ...only], { cwd: copy, stdio: "inherit" });
+      return new Promise((done, failed) => { child.on("error", failed); child.on("close", done); });
+    }));
+    console.log(`${codes.filter((code) => code === 0).length}/${jobs} processes killed all their mutations`);
+    if (codes.some((code) => code !== 0)) process.exitCode = 1;
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  const options = parseArguments(process.argv.slice(2));
+  if (options.jobs === 1) main(options);
+  else await inParallel(options);
+}
