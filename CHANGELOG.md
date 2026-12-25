@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.14.0
+
+- `npx -y @lore-hex/trusted-router@latest login` prints a sign-in link and,
+  after approval, appends `TRUSTEDROUTER_API_KEY` to `.env` (or `.env.local`),
+  adding that file to `.gitignore` if needed. In a terminal it waits; in CI and
+  for coding agents it prints the link and ends, to be run again after approval.
+
 ## 0.13.1
 
 - `new ProviderPreferences({ minPrivacy: "trusted" })` is accepted. It asks for the providers

@@ -27,6 +27,23 @@ npm install @lore-hex/trusted-router
 Runs on Node 20+, Deno, Bun, and modern browsers — no native deps. The
 attestation verifier uses the WebCrypto SubtleCrypto API.
 
+## Get a key
+
+```bash
+npx -y @lore-hex/trusted-router@latest login
+```
+
+It prints a sign-in link. After you sign in and approve, the key is written to
+`.env` (or `.env.local` if you have one), and that name is added to
+`.gitignore` unless git ignores it already. In a terminal the command opens the
+link if it can and waits. In CI and for coding agents it prints the link and
+ends; the agent shows you the link and runs the same command again after you
+approve. `--wait` and `--no-wait` choose between the two.
+
+Use the key at `https://api.trustedrouter.com/v1` and start with
+`anthropic/claude-haiku-5.5`. Change its limit or revoke it at
+https://trustedrouter.com/console/api-keys.
+
 ## Command-line interface
 
 The same npm package includes the official `trustedrouter` CLI. Install it
@@ -58,10 +75,14 @@ compact JSONL `chat.delta` record per non-empty text delta followed by
 is deterministic.
 
 Every non-streaming command success in `--json` mode has the stable shape
-`{"command":"...","data":...,"ok":true}`. Errors go only to stderr as
-`{"error":{"message":"...","type":"..."},"ok":false}`, with
-`status_code` and `request_id` when available. Exit codes are stable by family:
-`0` success, `1` API/runtime failure, `2` usage/input error, and `3`
+`{"command":"...","data":...,"ok":true}`, except `login --json`, which emits
+`{"status":"waiting","link":...,"next":...}` or
+`{"status":"ready","env_file":...,"base_url":...,"model":...}`; when waiting,
+it prints two lines on stdout: `{"status":"waiting","link":...}` and then the
+ready object. Errors go only to stderr as
+`{"error":{"message":"...","type":"..."},"ok":false}`, with `status_code` and
+`request_id` when available. Exit codes are stable by family: `0` success, `1`
+API/runtime/timeout failure, `2` usage/input error, and `3`
 authentication/permission failure.
 
 `attest --verify` sends a fresh nonce and checks the document's signature,
@@ -72,12 +93,13 @@ exporter and runs a same-socket follow-up challenge.
 
 The CLI reads `TRUSTEDROUTER_API_KEY` (or the legacy `TR_API_KEY`) and never
 accepts a bearer as a command-line argument, where it could leak through shell
-history or the process list. Optional deployment overrides are
-`TRUSTEDROUTER_BASE_URL`, `TRUSTEDROUTER_CONTROL_BASE_URL`, and
+history or the process list. `login` never prints the key. Optional deployment
+overrides are `TRUSTEDROUTER_BASE_URL`, `TRUSTEDROUTER_CONTROL_BASE_URL`, and
 `TRUSTEDROUTER_WORKSPACE_ID`; `TR_BASE_URL` remains a legacy base-URL alias.
 Explicit `--help` output is always plain text, even alongside `--json`. Run
-`trustedrouter --help` or `trustedrouter chat --help` for the complete command
-reference. Invoking the CLI without a command is a usage error (exit `2`).
+`trustedrouter --help` or `trustedrouter login --help` for the complete command
+reference. Invoking `trustedrouter` with no arguments runs `login` when no key
+is in the environment, or prints help otherwise.
 
 ## Quick start
 
