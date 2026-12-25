@@ -254,10 +254,12 @@ export function copyTree(entry, to) {
 // Each process gets a copy of everything but the packages, which it only reads.
 async function inParallel(options) {
   const { only, shard, jobs } = options;
+  const { among, mutations } = chosen(options);
+  // No process to start. This one says which mutations do not run here, and fails.
+  if (mutations.length === 0) return main(options);
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "tr-mutations-")));
   try {
     if (isWithin(realpathSync("."), directory)) throw new Error(`The temporary directory is in the tree to copy: ${directory}`);
-    const { among, mutations } = chosen(options);
     const codes = await Promise.all(processShards(shard, jobs, mutations.length).map(([index, total]) => {
       const copy = join(directory, String(index));
       for (const entry of readdirSync(".")) {

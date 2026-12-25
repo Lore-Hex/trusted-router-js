@@ -115,34 +115,47 @@ test("mutation gate: the processes of a run share out its mutations", () => {
   assert.match(together.stdout, new RegExp(`^${names.length}/${names.length} processes killed`, "m"));
 });
 
-test("mutation gate: every machine divides the mutations alike, with the Sigstore packages or without", () => {
-  const packages = mkdtempSync(join(tmpdir(), "tr-mutation-gate-"));
+// One folder where the Sigstore packages are found, and one where they are not, whatever this machine has.
+function withFolders(check) {
+  const directory = mkdtempSync(join(tmpdir(), "tr-mutation-gate-"));
   try {
-    mkdirSync(join(packages, "@sigstore/verify"), { recursive: true });
-    writeFileSync(join(packages, "@sigstore/verify/index.js"), "");
+    const [packages, none] = ["packages", "none"].map((name) => ({ NODE_PATH: "", SIGSTORE_PACKAGES: join(directory, name) }));
+    const verify = join(packages.SIGSTORE_PACKAGES, "node_modules/@sigstore/verify");
+    mkdirSync(verify, { recursive: true });
+    writeFileSync(join(verify, "index.js"), "");
+    // It runs nothing: the number is wrong in both.
+    const found = (folder) => runAll(["--among=9", "sealed-custody: the signer"], folder).stderr;
+    assert.match(found(packages), /This copy has 1 of the 9 mutations/);
+    assert.match(found(none), /This copy has 0 of the 9 mutations/);
+    check(packages, none);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+test("mutation gate: every machine divides the mutations alike, with the Sigstore packages or without", () => {
+  withFolders((packages, none) => {
     const list = (folder, ...args) => {
-      const listed = runAll(["--list", ...args], { SIGSTORE_PACKAGES: folder });
+      const listed = runAll(["--list", ...args], folder);
       assert.equal(listed.status, 0, listed.stderr);
       return listed.stdout.trim().split("\n");
     };
-    const none = join(packages, "none");
     const all = list(packages);
     assert.ok(all.includes("sealed-custody: the signer") && new Set(all).size === all.length);
     const shards = [1, 2, 3].map((index) => list(packages, `--shard=${index}/3`));
     assert.deepEqual([1, 2, 3].map((index) => list(none, `--shard=${index}/3`)), shards);
     assert.deepEqual(shards.flat().sort(), all.sort());
-  } finally {
-    rmSync(packages, { recursive: true, force: true });
-  }
+  });
 });
 
-test("mutation gate: a run of which nothing runs here fails", () => {
-  const none = { SIGSTORE_PACKAGES: join(tmpdir(), "tr-no-such-folder") };
-  for (const jobs of ["--jobs=1", "--jobs=2"]) {
-    const result = runAll([jobs, "sealed-custody: the signer"], none);
-    assert.equal(result.status, 1, result.stdout);
-    assert.doesNotMatch(result.stdout, /KILLED/);
-  }
+test("mutation gate: a run of which nothing runs here fails, and says what did not run", () => {
+  withFolders((_, none) => {
+    for (const jobs of ["--jobs=1", "--jobs=2"]) {
+      const result = runAll([jobs, "sealed-custody: the signer"], none);
+      assert.equal(result.status, 1, result.stdout);
+      assert.equal(result.stdout, "NOT RUN, the @sigstore packages are not here: sealed-custody: the signer\n0/0 mutations killed\n");
+    }
+  });
 });
 
 test("mutation gate: a process that finds other mutations than the run that started it fails", () => {
@@ -161,7 +174,7 @@ test("mutation gate: a process that finds other mutations than the run that star
 
 test("mutation gate: a run that has no mutation, or would copy itself, fails", () => {
   const nothing = runAll(["--jobs=2", "no such mutation"]);
-  assert.match(nothing.stdout, /^0\/0 processes killed all their mutations/m, nothing.stderr);
+  assert.equal(nothing.stdout, "0/0 mutations killed\n", nothing.stderr);
   assert.equal(nothing.status, 1);
   const inside = mkdtempSync(join(root, "tmp-mutation-gate-"));
   try {
