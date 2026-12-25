@@ -173,8 +173,10 @@ export function parseArguments(args) {
     seen.add(name);
     const shard = /^--shard=([1-9]\d*)\/([1-9]\d*)$/.exec(arg);
     const jobs = /^--jobs=([1-9]\d?)$/.exec(arg);
+    const among = /^--among=([1-9]\d*)$/.exec(arg);
     if (shard && Number(shard[1]) <= Number(shard[2])) options.shard = [Number(shard[1]), Number(shard[2])];
     else if (jobs) options.jobs = Number(jobs[1]);
+    else if (among) options.among = Number(among[1]);
     else if (arg.startsWith("--")) throw new Error(`Not an option of this runner: ${arg}`);
     else options.only.push(arg);
   }
@@ -209,17 +211,24 @@ function runLintCase([name, source, rule]) {
 
 function chosen({ only, shard }) {
   const named = ({ name }) => only.length === 0 || only.some((text) => name.includes(text));
+  const all = [
+    ...cases.map((c) => ({ name: c.name, run: () => checkSourceMutation(c) })),
+    ...lintCases.map((c) => ({ name: c[0], run: () => runLintCase(c) })),
+  ].filter(named);
   return {
-    mutations: select([
-      ...cases.map((c) => ({ name: c.name, run: () => checkSourceMutation(c) })),
-      ...lintCases.map((c) => ({ name: c[0], run: () => runLintCase(c) })),
-    ].filter(named), shard),
+    among: all.length,
+    mutations: select(all, shard),
     absent: shard[0] === 1 ? notRun.filter((name) => named({ name })) : [],
   };
 }
 
 function main(options) {
-  const { mutations, absent } = chosen(options);
+  const { among, mutations, absent } = chosen(options);
+  // A process of a parallel run shares out the mutations it finds itself. If it finds others than the run that started
+  // it, some would run nowhere: its copy does not see @sigstore packages that are in a folder above the checkout.
+  if (options.among !== undefined && options.among !== among) {
+    throw new Error(`This copy has ${among} of the ${options.among} mutations. Use --jobs=1, or install the packages in the checkout.`);
+  }
   const report = mutations.map(({ run }) => run());
   for (const name of absent) console.log(`NOT RUN, the @sigstore packages are not here: ${name}`);
   console.log(`${report.filter((r) => r.killed).length}/${report.length} mutations killed`);
@@ -246,13 +255,14 @@ async function inParallel(options) {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "tr-mutations-")));
   try {
     if (isWithin(realpathSync("."), directory)) throw new Error(`The temporary directory is in the tree to copy: ${directory}`);
-    const codes = await Promise.all(processShards(shard, jobs, chosen(options).mutations.length).map(([index, total]) => {
+    const { among, mutations } = chosen(options);
+    const codes = await Promise.all(processShards(shard, jobs, mutations.length).map(([index, total]) => {
       const copy = join(directory, String(index));
       for (const entry of readdirSync(".")) {
         if (entry !== "node_modules" && entry !== ".git") copyTree(entry, join(copy, entry));
       }
       symlinkSync(resolve("node_modules"), join(copy, "node_modules"));
-      const child = spawn(process.execPath, ["scripts/mutation-check.mjs", `--shard=${index}/${total}`, ...only], { cwd: copy, stdio: "inherit" });
+      const child = spawn(process.execPath, ["scripts/mutation-check.mjs", `--shard=${index}/${total}`, `--among=${among}`, ...only], { cwd: copy, stdio: "inherit" });
       return new Promise((done, failed) => { child.on("error", failed); child.on("close", done); });
     }));
     console.log(`${codes.filter((code) => code === 0).length}/${codes.length} processes killed all their mutations`);

@@ -76,7 +76,8 @@ test("mutation gate: an option that is not understood is an error", () => {
   assert.deepEqual(parseArguments(["--shard=2/3", "--jobs=4", "a name"]), { only: ["a name"], shard: [2, 3], jobs: 4 });
   assert.throws(() => parseArguments(["--shard=1/2", "--shard=2/2"]), /Given twice: --shard/);
   assert.throws(() => parseArguments(["--jobs=2", "--jobs=2"]), /Given twice: --jobs/);
-  for (const arg of ["--shard=0/3", "--shard=4/3", "--shard=1", "--shard=1/0", "--jobs=0", "--jobs=x", "--other"]) {
+  assert.equal(parseArguments(["--among=547"]).among, 547);
+  for (const arg of ["--shard=0/3", "--shard=4/3", "--shard=1", "--shard=1/0", "--jobs=0", "--jobs=x", "--among=0", "--other"]) {
     assert.throws(() => parseArguments([arg]), /Not an option/);
   }
 });
@@ -112,6 +113,20 @@ test("mutation gate: the processes of a run share out its mutations", () => {
   assert.equal(together.status, 0, together.stdout + together.stderr);
   assert.deepEqual(killed(together.stdout), names);
   assert.match(together.stdout, new RegExp(`^${names.length}/${names.length} processes killed`, "m"));
+});
+
+test("mutation gate: a process that finds other mutations than the run that started it fails", () => {
+  const directory = mkdtempSync(join(tmpdir(), "tr-mutation-gate-"));
+  try {
+    mkdirSync(join(directory, "src"));
+    const run = (...args) => spawnSync(process.execPath, [fileURLToPath(runner), ...args, "no such mutation"], { cwd: directory, encoding: "utf8" });
+    assert.match(run("--among=7").stderr, /This copy has 0 of the 7 mutations/);
+    assert.equal(run("--among=7").status, 1);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+  // The run tells each process how many there are.
+  assert.match(readFileSync(fileURLToPath(runner), "utf8"), /`--shard=\$\{index\}\/\$\{total\}`, `--among=\$\{among\}`/);
 });
 
 test("mutation gate: a run that has no mutation, or would copy itself, fails", () => {
