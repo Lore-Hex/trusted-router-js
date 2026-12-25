@@ -2,10 +2,14 @@
 // These are runtime regression checks: esbuild permits the old unsafe TS assertions.
 // With arguments, only the mutations whose names hold one of them are run. It is
 // an error when none is run.
-import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+// --shard=I/N runs the chosen mutations whose index is I-1 modulo N, so the shards
+// 1/N to N/N run each of them once. --jobs=J splits a shard among J processes, each
+// in a copy of the tree, so that no two mutations ever share files.
+import { cpSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { buildSync } from "esbuild";
 import { sealedMutations } from "./sealed-mutations.mjs";
@@ -104,7 +108,7 @@ mutation("telemetry timeout record", "internal/telemetry.ts", '(isRecord(error) 
 
 // The checks of sealed batches have a table of their own. Some of its rows need
 // the optional Sigstore packages, found where their tests find them.
-const notRun = [];
+const notRun = new Set();
 function sigstoreIsHere() {
   const { SIGSTORE_PACKAGES: folder } = process.env;
   try {
@@ -116,8 +120,9 @@ function sigstoreIsHere() {
 }
 const withSigstore = sigstoreIsHere();
 for (const { name, file, before, after, test, pattern, needs } of sealedMutations) {
-  if (needs === "sigstore" && !withSigstore) notRun.push(name);
-  else mutation(name, file, before, after, test, pattern);
+  // It keeps its place in the list: shards on machines with and without the packages divide it alike.
+  if (needs === "sigstore" && !withSigstore) notRun.add(name);
+  mutation(name, file, before, after, test, pattern);
 }
 
 function compile(file) {
@@ -138,9 +143,13 @@ export function checkSourceMutation(c, limitMs = 20_000) {
     compile(c.file);
     // Parse a stable format instead of Node's version/terminal-dependent default.
     const run = spawnSync(process.execPath, ["--test", "--test-reporter=tap", `--test-timeout=${limitMs}`, "--test-force-exit", `--test-name-pattern=${c.pattern}`, c.test], { encoding: "utf8" });
-    const failed = /\nnot ok /m.test(run.stdout);
-    const killed = run.status !== 0 && failed;
-    const failures = [...run.stdout.matchAll(/^not ok \d+ - (.+)$/gm)].map((m) => m[1]);
+    // Only a test that failed shows the mutation was noticed; one that did still counts if the program died later. A
+    // test program that dies before any test fails (a signal, an early exit) is reported as "not ok" too, under its
+    // file's name. Node 22 also reports a test that never ended that way, with a failure type of its own.
+    const failures = [...run.stdout.matchAll(/^not ok \d+ - (.+)\n((?:  .*\n)*)/gm)]
+      .filter(([, name, detail]) => resolve(name) !== resolve(c.test) || /^  failureType: 'testTimeoutFailure'$/m.test(detail))
+      .map((m) => m[1]);
+    const killed = run.status !== 0 && run.signal === null && failures.length > 0;
     const result = { name: c.name, file: c.file, killed, failures };
     console.log(`${killed ? "KILLED" : "SURVIVED"}: ${c.name}`);
     if (!killed) throw new Error(`SURVIVED: ${c.name}\n${run.stdout.slice(-1200)}\n${run.stderr}`);
@@ -151,28 +160,125 @@ export function checkSourceMutation(c, limitMs = 20_000) {
   }
 }
 
-function main(only) {
-  const chosen = (name) => only.length === 0 || only.some((text) => name.includes(text));
-  const report = cases.filter(({ name }) => chosen(name)).map((c) => checkSourceMutation(c));
-  const mutantDir = mkdtempSync("src/mutation-");
-  const mutantFile = `${mutantDir}/lint.ts`;
-  try {
-    for (const [name, source, rule] of [
-      ["lint prototype literal", 'export function regression(key: string) { return ({ linux: "linux" })[key as "linux"]; }\n', "no-restricted-syntax"],
-      ["lint JSON.parse assertion", 'interface SomeType { value: string }\nexport function regression(text: string) { return JSON.parse(text) as SomeType; }\n', "boundaries/no-assert-any"],
-    ].filter(([name]) => chosen(name))) {
-      try {
-        writeFileSync(mutantFile, source);
-        const run = spawnSync("npm", ["run", "lint"], { encoding: "utf8" });
-        const killed = run.status !== 0 && run.stdout.includes(rule);
-        report.push({ name, killed });
-        console.log(`${killed ? "KILLED" : "SURVIVED"}: ${name}`);
-      } finally { rmSync(mutantFile, { force: true }); }
-    }
-  } finally { rmSync(mutantDir, { recursive: true, force: true }); }
-  for (const name of notRun.filter(chosen)) console.log(`NOT RUN, the @sigstore packages are not here: ${name}`);
-  console.log(`${report.filter((r) => r.killed).length}/${report.length} mutations killed`);
-  if (report.length === 0 || report.some((r) => !r.killed)) process.exitCode = 1;
+const lintCases = [
+  ["lint prototype literal", 'export function regression(key: string) { return ({ linux: "linux" })[key as "linux"]; }\n', "no-restricted-syntax"],
+  ["lint JSON.parse assertion", 'interface SomeType { value: string }\nexport function regression(text: string) { return JSON.parse(text) as SomeType; }\n', "boundaries/no-assert-any"],
+];
+
+export function parseArguments(args) {
+  const options = { only: [], shard: [1, 1], jobs: 1 };
+  const seen = new Set();
+  for (const arg of args) {
+    const name = arg.startsWith("--") ? arg.split("=", 1)[0] : undefined;
+    if (name && seen.has(name)) throw new Error(`Given twice: ${name}`);
+    seen.add(name);
+    const shard = /^--shard=([1-9]\d*)\/([1-9]\d*)$/.exec(arg);
+    const jobs = /^--jobs=([1-9]\d?)$/.exec(arg);
+    const among = /^--among=([1-9]\d*)$/.exec(arg);
+    if (shard && Number(shard[1]) <= Number(shard[2])) options.shard = [Number(shard[1]), Number(shard[2])];
+    else if (jobs) options.jobs = Number(jobs[1]);
+    else if (among) options.among = Number(among[1]);
+    else if (arg === "--list") options.list = true;
+    else if (arg.startsWith("--")) throw new Error(`Not an option of this runner: ${arg}`);
+    else options.only.push(arg);
+  }
+  // What a parallel run tells its own processes, each of which is one.
+  if (options.among !== undefined && options.jobs !== 1) throw new Error("--among is not for a parallel run");
+  return options;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) main(process.argv.slice(2));
+export function select(items, [index, total]) {
+  return items.filter((_, at) => at % total === index - 1);
+}
+
+// The shard each process runs, so that together they run this one. No process without a mutation: it would fail.
+export function processShards([index, total], jobs, mutations) {
+  const count = Math.min(jobs, mutations);
+  return Array.from({ length: count }, (_, job) => [index + job * total, total * count]);
+}
+
+export function allSucceeded(codes) {
+  return codes.length > 0 && codes.every((code) => code === 0);
+}
+
+function runLintCase([name, source, rule]) {
+  const mutantDir = mkdtempSync("src/mutation-");
+  try {
+    writeFileSync(`${mutantDir}/lint.ts`, source);
+    const run = spawnSync("npm", ["run", "lint"], { encoding: "utf8" });
+    // ESLint ends with 1 when it found something wrong, and otherwise when it did not finish.
+    const killed = run.status === 1 && run.stdout.includes(rule);
+    console.log(`${killed ? "KILLED" : "SURVIVED"}: ${name}`);
+    return { name, killed };
+  } finally { rmSync(mutantDir, { recursive: true, force: true }); }
+}
+
+function chosen({ only, shard }) {
+  const named = ({ name }) => only.length === 0 || only.some((text) => name.includes(text));
+  const here = ({ name }) => !notRun.has(name);
+  const all = [
+    ...cases.map((c) => ({ name: c.name, run: () => checkSourceMutation(c) })),
+    ...lintCases.map((c) => ({ name: c[0], run: () => runLintCase(c) })),
+  ].filter(named);
+  const own = select(all, shard);
+  return { own, among: all.filter(here).length, mutations: own.filter(here), absent: own.filter((item) => !here(item)) };
+}
+
+function main(options) {
+  const { among, mutations, absent } = chosen(options);
+  // A process of a parallel run finds the mutations again, in its copy. One that finds fewer than the run that started
+  // it would leave some out: a copy does not see @sigstore packages that are in a folder above the checkout.
+  if (options.among !== undefined && options.among !== among) {
+    throw new Error(`This copy has ${among} of the ${options.among} mutations. Use --jobs=1, or install the packages in the checkout.`);
+  }
+  const report = mutations.map(({ run }) => run());
+  for (const { name } of absent) console.log(`NOT RUN, the @sigstore packages are not here: ${name}`);
+  console.log(`${report.filter((r) => r.killed).length}/${report.length} mutations killed`);
+  // A process of a parallel run may have only mutations that do not run here. The whole run may not.
+  const nothing = options.among === undefined ? report.length === 0 : mutations.length + absent.length === 0;
+  if (nothing || report.some((r) => !r.killed)) process.exitCode = 1;
+}
+
+export function isWithin(directory, inside) {
+  const path = relative(directory, inside);
+  return path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path);
+}
+
+// A copied symbolic link names the original, which a mutation would then write to. cpSync's `dereference` leaves the
+// links inside a folder as they are, and this repository has none.
+export function copyTree(entry, to) {
+  cpSync(entry, to, { recursive: true, filter(source) {
+    if (lstatSync(source).isSymbolicLink()) throw new Error(`A symbolic link, which a copy would share: ${source}`);
+    return true;
+  } });
+}
+
+// Each process gets a copy of everything but the packages, which it only reads.
+async function inParallel(options) {
+  const { only, shard, jobs } = options;
+  const { among, mutations } = chosen(options);
+  // No process to start. This one says which mutations do not run here, and fails.
+  if (mutations.length === 0) return main(options);
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), "tr-mutations-")));
+  try {
+    if (isWithin(realpathSync("."), directory)) throw new Error(`The temporary directory is in the tree to copy: ${directory}`);
+    const codes = await Promise.all(processShards(shard, jobs, mutations.length).map(([index, total]) => {
+      const copy = join(directory, String(index));
+      for (const entry of readdirSync(".")) {
+        if (entry !== "node_modules" && entry !== ".git") copyTree(entry, join(copy, entry));
+      }
+      symlinkSync(resolve("node_modules"), join(copy, "node_modules"));
+      const child = spawn(process.execPath, ["scripts/mutation-check.mjs", `--shard=${index}/${total}`, `--among=${among}`, ...only], { cwd: copy, stdio: "inherit" });
+      return new Promise((done, failed) => { child.on("error", failed); child.on("close", done); });
+    }));
+    console.log(`${codes.filter((code) => code === 0).length}/${codes.length} processes killed all their mutations`);
+    if (!allSucceeded(codes)) process.exitCode = 1;
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  const options = parseArguments(process.argv.slice(2));
+  if (options.list) for (const { name } of chosen(options).own) console.log(name);
+  else if (options.jobs === 1) main(options);
+  else await inParallel(options);
+}
