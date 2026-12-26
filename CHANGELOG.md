@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.14.2
+
+- Encrypted (sealed) batches and sealed Pool orders are no longer a preview. The
+  README and a comment say so; the code is the same as in 0.14.1.
+
 ## 0.14.1
 
 - `npx -y trustedrouter@latest login` does the same as
