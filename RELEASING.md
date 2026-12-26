@@ -2,12 +2,14 @@
 
 ## How a release happens
 
-1. Bump `version` in `package.json` and update `CHANGELOG.md`.
+1. Bump `version` in `package.json` and in `packages/trustedrouter/package.json`
+   (there also the dependency; a test checks), and update `CHANGELOG.md`.
 2. Commit to `main` and let CI (`.github/workflows/ci.yml`) go green.
 3. Push a tag `vX.Y.Z` (matching `package.json`). The
    `.github/workflows/release.yml` workflow triggers on `v*` tags, re-runs
    `npm run check` + `npm test`, then publishes with
-   `npm publish --provenance`.
+   `npm publish --provenance`. When npm serves the new version, it publishes
+   `packages/trustedrouter`, the same command under a short name, the same way.
 
 ```bash
 git tag v0.4.0
@@ -30,6 +32,12 @@ Add GitHub Actions publisher**:
 - Organization / repository: `Lore-Hex/trusted-router-js`
 - Workflow filename: `release.yml`
 - Environment: `npm`
+
+The package `trustedrouter` needs the same entry:
+
+```bash
+npm trust github trustedrouter --repo Lore-Hex/trusted-router-js --file release.yml --env npm --allow-publish
+```
 
 Allow direct publishing for that trusted publisher. No npm token is used.
 The release compares the SHA-512 of tarballs from two runners and installs

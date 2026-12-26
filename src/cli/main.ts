@@ -122,7 +122,7 @@ Exit codes:
 
 const COMMAND_HELP: Readonly<Record<string, string | undefined>> = Object.freeze({
   login: `Usage: trustedrouter login [options]
-       npx -y @lore-hex/trusted-router@latest login [options]
+       npx -y trustedrouter@latest login [options]
 
 Sign in to get an API key and append TRUSTEDROUTER_API_KEY to .env.local
 (if present) or .env. In a terminal it opens the link if it can and waits.

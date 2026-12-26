@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.14.1
+
+- `npx -y trustedrouter@latest login` does the same as
+  `npx -y @lore-hex/trusted-router@latest login`. The package `trustedrouter`
+  only starts this package's command, and is now published with each release.
+
 ## 0.14.0
 
 - `npx -y @lore-hex/trusted-router@latest login` prints a sign-in link and,
