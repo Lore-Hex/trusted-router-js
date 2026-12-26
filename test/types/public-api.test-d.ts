@@ -4,6 +4,7 @@
 // Compile-only consumer contract: all public imports go through package exports.
 import {
   TrustedRouter,
+  ProviderPreferences,
   collectCompletion,
   createOAuthPkcePair,
   SealedBatchError,
@@ -19,6 +20,8 @@ import {
   type ChatCompletionChunk,
   type OAuthAuthorization,
   type OAuthIdentity,
+  type EmbeddingsRequest,
+  type ProviderPreferencesOptions,
   type BatchRequest,
   type ExternalResultKey,
   type ReplacedBatch,
@@ -94,6 +97,32 @@ for await (const chunk of chunks) {
   const kind: "chat.completion.chunk" | undefined = chunk.object;
   const delta: string | null | undefined = chunk.choices[0]?.delta?.content;
 }
+
+const embeddingsOf = (provider: Exclude<EmbeddingsRequest["provider"], undefined>) =>
+  client.embeddings({ model: "text-embed", input: "hello", provider });
+const plainPreferences: ProviderPreferencesOptions = { minPrivacy: "zdr" };
+embeddingsOf(null);
+embeddingsOf(ProviderPreferences.zdr());
+embeddingsOf(new ProviderPreferences(plainPreferences));
+embeddingsOf({ order: ["openai"], min_privacy: "zdr", max_price: { prompt: 1 } });
+embeddingsOf({ order: ["openai"], sort: null });
+embeddingsOf({ zdr: true, provider_country: "us" });
+const inferred = { order: ["openai"], min_privacy: "zdr" };
+embeddingsOf(inferred);
+// @ts-expect-error The API refuses these names: `new ProviderPreferences(...)` turns them into its own.
+embeddingsOf(plainPreferences);
+// @ts-expect-error It is min_privacy.
+embeddingsOf({ minPrivacy: "zdr" });
+// @ts-expect-error It is max_price.
+embeddingsOf({ maxPrice: { prompt: 1 } });
+// @ts-expect-error It is allow_fallbacks.
+embeddingsOf({ allowFallbacks: false });
+// @ts-expect-error It is require_parameters.
+embeddingsOf({ requireParameters: true });
+// @ts-expect-error It is data_collection.
+embeddingsOf({ dataCollection: "deny" });
+// @ts-expect-error The API has no such level.
+embeddingsOf({ min_privacy: "none" });
 const collected: ChatCompletion = collectCompletion([
   { object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: "Hi" } }] },
 ]);
