@@ -30,7 +30,7 @@ attestation verifier uses the WebCrypto SubtleCrypto API.
 ## Get a key
 
 ```bash
-npx -y @lore-hex/trusted-router@latest login
+npx -y trustedrouter@latest login
 ```
 
 It prints a sign-in link. After you sign in and approve, the key is written to
@@ -47,7 +47,8 @@ https://trustedrouter.com/console/api-keys.
 ## Command-line interface
 
 The same npm package includes the official `trustedrouter` CLI. Install it
-globally, invoke it through `npx`, or keep it as a project dependency:
+globally, run it once with `npx -y trustedrouter@latest` (a small package that
+only starts this CLI), or keep it as a project dependency:
 
 ```bash
 npm install --global @lore-hex/trusted-router

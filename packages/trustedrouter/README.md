@@ -1,14 +1,16 @@
 # trustedrouter
 
-CLI wrapper package for [`@lore-hex/trusted-router`](https://www.npmjs.com/package/@lore-hex/trusted-router).
-
-This package installs `@lore-hex/trusted-router` and exposes its `trustedrouter` command-line executable.
+The `trustedrouter` command of [`@lore-hex/trusted-router`](https://www.npmjs.com/package/@lore-hex/trusted-router), under a short name.
+Each version runs the same version of that package.
 
 ## Quick start
 
 ```bash
-npx -y @lore-hex/trusted-router@latest login
+npx -y trustedrouter@latest login
 ```
+
+It prints a sign-in link, and after you approve, puts an API key into `.env`.
+Keep the `@latest`: without it, `npx` runs an older copy if your project has one.
 
 ## Documentation
 

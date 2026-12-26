@@ -59,6 +59,32 @@ jobs:
           echo "RELEASE_TARBALL=$pkg" >> "$GITHUB_ENV"
       - run: npm publish "$RELEASE_TARBALL" --registry=https://registry.npmjs.org --access public --provenance
 
+  # The same command under a short name. It depends on exactly this version, so
+  # it can only be installed once npm serves that, a few minutes later.
+  publish-alias:
+    needs: publish
+    runs-on: ubuntu-latest
+    environment: npm
+    timeout-minutes: 30
+    permissions:
+      id-token: write   # required for npm OIDC trusted publishing
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: ".node-version"
+      - run: npm install -g npm@11.21.3 --registry=https://registry.npmjs.org
+      - name: Install it as a user would, once npm serves the main package
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg=$PWD/packages/trustedrouter/$(cd packages/trustedrouter && npm pack --silent)
+          until npm install --prefix "$RUNNER_TEMP/alias-smoke" --prefer-online --ignore-scripts "$pkg"; do sleep 15; done
+          test "$("$RUNNER_TEMP/alias-smoke/node_modules/.bin/trustedrouter" --version)" = "trustedrouter ${GITHUB_REF_NAME#v}"
+          echo "ALIAS_TARBALL=$pkg" >> "$GITHUB_ENV"
+      - run: npm publish "$ALIAS_TARBALL" --registry=https://registry.npmjs.org --access public --provenance
+
   github-release:
     needs: publish
     runs-on: ubuntu-latest
