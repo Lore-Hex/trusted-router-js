@@ -64,7 +64,7 @@ trustedrouter attest --verify --json
 trustedrouter attest --session --json
 
 # No global install:
-npx --yes @lore-hex/trusted-router models --json
+npx -y trustedrouter@latest models --json
 ```
 
 `chat` accepts a positional prompt, an explicit `-`, or piped stdin when the

@@ -239,7 +239,7 @@ test("packages/trustedrouter alias package matches main version, exact dependenc
   for (const file of ["README.md", "packages/trustedrouter/README.md", "src/cli/main.ts"]) {
     const text = await readFile(path.join(root, file), "utf8");
     assert.match(text, /\bnpx -y trustedrouter@latest login\b/, file);
-    assert.doesNotMatch(text, /\bnpx\s+(?:-y\s+|--yes\s+)?trustedrouter(?!@latest)\b/, file);
+    assert.doesNotMatch(text, /\bnpx\s+(?:-y\s+|--yes\s+)?trustedrouter(?!@latest\b)\b/, file);
   }
 
   const binPath = path.resolve(aliasRoot, aliasPkg.bin.trustedrouter);
