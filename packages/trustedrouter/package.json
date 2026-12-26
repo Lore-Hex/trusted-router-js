@@ -1,6 +1,6 @@
 {
   "name": "trustedrouter",
-  "version": "0.14.2",
+  "version": "0.14.3",
   "description": "CLI alias for @lore-hex/trusted-router",
   "type": "module",
   "bin": {
@@ -12,7 +12,7 @@
     "LICENSE"
   ],
   "dependencies": {
-    "@lore-hex/trusted-router": "0.14.2"
+    "@lore-hex/trusted-router": "0.14.3"
   },
   "engines": {
     "node": ">=20"
