@@ -709,16 +709,21 @@ What each call checks before it returns anything:
 - `verify(bytes)` makes those checks, without the network, on the answer to a read
   that you saved as it came.
 
-A create whose outcome is not known (no answer, a receipt that cannot be read or does
-not verify, a `409` that settles nothing, a `429`, a `5xx`) is sent again, the same
-bytes, while another attempt fits in `timeout` milliseconds: 300,000 for a create and
-60,000 for a read unless you say otherwise. The first attempt is always made, and one
-under way is not cut short. The library never seals the same requests a second time by
-itself. If the outcome stays unknown, `SealedCreateUncertainError` says that **the
-batch may exist**, and both files stay. `signal` ends a call at once, whatever it
-waits for, with its own reason, and the library sends nothing more for it. (An update
-of the Sigstore root that is under way goes on, since all calls share it.) A create
-that had gone out by then may exist too, and its files stay. Then
+A create is sent again, the same bytes, while its outcome is not known and another
+attempt fits in `timeout` milliseconds: 300,000 for a create and 60,000 for a read
+unless you say otherwise. That is so after no answer, a `429`, a `5xx`, a `200` or `202`
+without a receipt that verifies, and some `409` answers: one with a body over 4,096
+bytes, one without an error code that the library can read, one with the code
+`sealing_key_unknown`, and one with the code `sealing_key_expired` in which no refusal
+verifies. Any other `409` ends the create. After a refusal that verifies, the library
+first looks for the batch by its ID, since an earlier attempt may have got through. The
+first attempt is always made, and one under way is not cut short. The library never
+seals the same requests a second time by itself. If the outcome stays unknown,
+`SealedCreateUncertainError` says that **the batch may exist**, and both files stay.
+`signal` ends a call at once, whatever it waits for, with its own reason, and the
+library sends nothing more for it. (An update of the Sigstore root that is under way
+goes on, since all calls share it.) A create that had gone out by then may exist too,
+and its files stay. Then
 
 - `create({ jobFile })` alone sends the stored body again,
 - `refresh()` of the opened job looks for the batch, or
