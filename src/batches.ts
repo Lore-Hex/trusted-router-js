@@ -16,15 +16,15 @@
  * that only you can read. Let one program at a time work on a job file: nothing
  * locks it.
  *
- * Sealed batches are a preview, and they need Node: a job file needs a file
- * system. Importing the package in a browser goes on working. What needs Node is
- * loaded at the first sealed call. The preview covers the gateway's four batch
- * endpoints, and sealed Pool orders (`pool`, see `create`) on all of them but
+ * Sealed batches need Node: a job file needs a file system. Importing the package
+ * in a browser goes on working. What needs Node is loaded at the first sealed call.
+ * Sealed batches cover the gateway's four batch endpoints, and sealed Pool orders
+ * (`pool`, see `create`) all of them but
  * `/v1/embeddings`. Save finished results before the time for reading ends: it is 28
  * days from the signed summary's `endedAt`, or 25 for a Pool order.
  *
  * An **unsealed** batch (`createUnsealed`) is encrypted at rest with the cloud's
- * key service, as today's API has it. A batch says which it is in its `sealed`
+ * key service, as the plain batch API has it. A batch says which it is in its `sealed`
  * member.
  */
 import type { TrustedRouter } from "./client.js";

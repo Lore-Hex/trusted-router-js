@@ -570,7 +570,7 @@ Send `Connection: close` (or otherwise avoid connection reuse) between
 retries — a kept-alive connection pins every retry to the same instance and
 the loop never converges.
 
-## Encrypted batches (preview)
+## Encrypted batches
 
 `client.batches` sends many requests as one job, for the gateway's four batch
 endpoints: `/v1/chat/completions`, `/v1/responses`, `/v1/messages` and
@@ -754,7 +754,7 @@ the Sigstore root from `tuf-repo-cdn.sigstore.dev`, at the first check and then 
 first one after 12 hours, or after 10 minutes when an update failed. Until one
 succeeds, the root that ships with that package is used.
 
-The first version has these limits:
+Encrypted batches have these limits in this client:
 
 - **Node only.** The package still imports in a browser, where a sealed call says
   that it needs Node.
@@ -773,7 +773,7 @@ The first version has these limits:
   body's, which is about 7.5 MiB of requests.
 - The command-line program has no commands for batches.
 
-Unsealed batches are today's API, and need none of this:
+Unsealed batches use the plain batch API, and need none of this:
 
 ```js
 const batch = await client.batches.createUnsealed({
