@@ -2,7 +2,10 @@
 // they are asked and send nothing.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createServer } from "node:http";
 import { setImmediate as turn } from "node:timers/promises";
+import { promisify } from "node:util";
 import { runInNewContext } from "node:vm";
 
 import { DEFAULT_ANSWER_TIMEOUT_MS, TrustedRouter } from "../dist/index.js";
@@ -16,6 +19,8 @@ const ANSWERS = {
 };
 const OTHERS = {
   chatCompletions: (client) => client.chatCompletions({ model: "m", messages: MESSAGES }),
+  chatCompletionsText: (client) => drain(client.chatCompletionsText({ model: "m", messages: MESSAGES })),
+  fusion: (client) => client.fusion({ messages: MESSAGES }),
   chatCompletionsChunks: (client) => drain(client.chatCompletionsChunks({ model: "m", messages: MESSAGES })),
   chatCompletionsRawStream: (client) => drain(client.chatCompletionsRawStream({ model: "m", messages: MESSAGES })),
   responsesEvents: (client) => drain(client.responsesEvents({ model: "m", input: "hi" })),
@@ -38,11 +43,13 @@ const { constructor: Agent } = inner ? own[inner] : own;
 const DispatcherBase = Object.getPrototypeOf(Agent);
 /** What an agent does when undici's `dispatch` and all that is around it are done. */
 const DISPATCH = Object.getOwnPropertySymbols(Agent.prototype).find((one) => one.description === "dispatch");
+class ProxyAgent extends DispatcherBase {}
 /** The class of Node's own with NODE_USE_ENV_PROXY, as far as it matters here. */
 class EnvHttpProxyAgent extends DispatcherBase {
   constructor(options) {
     super();
-    this[Symbol("no proxy agent")] = new Agent(options);
+    const agents = { no: new Agent(options), http: new ProxyAgent(), https: new ProxyAgent() };
+    for (const [name, agent] of Object.entries(agents)) this[Symbol(`${name} proxy agent`)] = agent;
   }
 
   [DISPATCH](...given) { return Agent.prototype[DISPATCH].apply(this, given); }
@@ -71,8 +78,8 @@ async function asked(call, dispatchers = {}, end = () => { throw new Error("noth
   const kinds = new Set([Agent.prototype, Object.getPrototypeOf(own)]);
   const before = [...kinds].map((kind) => [kind, kind[DISPATCH]]);
   for (const kind of kinds) {
-    kind[DISPATCH] = function note(options) {
-      seen.push({ by: this, ...options });
+    kind[DISPATCH] = function note(options, handler) {
+      seen.push({ by: this, handler, ...options });
       return end(seen);
     };
   }
@@ -185,6 +192,8 @@ for (const [name, call] of Object.entries(ANSWERS)) {
   test(`${name} leaves a dispatcher that the program chose alone`, async () => {
     const theirs = [];
     const dispatch = (options) => { theirs.push(options); throw new Error("nothing is sent"); };
+    // As packages do it that keep the look of a function they wrap.
+    const mimic = (wrapper) => Object.assign(wrapper, { toString: () => `/* wrapped */ ${Agent.prototype.dispatch}` });
     class Slow extends Agent {}
     const Named = { Agent: class Agent extends Slow { constructor() { super({ headersTimeout: 100 }); } } }.Agent;
     class Routed {
@@ -205,6 +214,7 @@ for (const [name, call] of Object.entries(ANSWERS)) {
       [new Slow(), true],
       [new Named(), true],
       // Something that the program put around an agent, or a dispatcher of its own.
+      [Object.assign(new Agent(), { dispatch: mimic(dispatch) }), true],
       [Object.assign(new Agent(), { dispatch }), true],
       [around(new Agent()), true], // As undici's own `compose` does it.
       [new Routed(), true],
@@ -220,7 +230,7 @@ for (const [name, call] of Object.entries(ANSWERS)) {
   });
 
   test(`${name} leaves agents alone whose class the program changed`, async () => {
-    for (const kind of [Agent.prototype, DispatcherBase.prototype]) {
+    for (const kind of [Agent.prototype, ProxyAgent.prototype, DispatcherBase.prototype]) {
       const before = Object.getOwnPropertyDescriptor(kind, "dispatch");
       const { dispatch } = kind;
       kind.dispatch = function limited(options, handler) {
@@ -228,10 +238,11 @@ for (const [name, call] of Object.entries(ANSWERS)) {
       };
       try {
         for (const options of [{}, { timeout: 0 }, { timeout: 60_000 }]) {
+          // The class, or for the proxies' agents, that of the parts that send.
           for (const agent of [new Agent(), new EnvHttpProxyAgent()]) {
-            if (kind === Agent.prototype && !(agent instanceof Agent)) continue;
+            if (kind === ProxyAgent.prototype && agent instanceof Agent) continue;
             const seen = await asked(() => call(client(), options), { [PLACE]: agent });
-            assert.deepEqual(waits(seen), [[100, 200]]);
+            assert.deepEqual(waits(seen), [agent instanceof kind.constructor ? [100, 200] : NONE]);
           }
         }
       } finally {
@@ -272,6 +283,11 @@ for (const [name, call] of Object.entries(ANSWERS)) {
     assert.equal(String(theirs), String(globalThis.fetch));
     const seen = await asked(() => call(client({ fetchImpl: theirs })));
     assert.deepEqual(waits(seen), [NONE]);
+  });
+
+  test(`${name} works with a fetch that does not let itself be looked at`, async () => {
+    const shy = new Proxy(globalThis.fetch, { getPrototypeOf() { throw new Error("no"); } });
+    assert.deepEqual(waits(await asked(() => call(client({ fetchImpl: shy })))), [NONE]);
   });
 
   test(`${name} has one timeout for all its attempts`, async (t) => {
@@ -412,8 +428,73 @@ for (const [name, call] of Object.entries({
 }
 
 for (const [name, call] of Object.entries(OTHERS)) {
-  test(`${name} keeps the runtime's own limits`, async () => {
+  test(`${name} keeps the runtime's own limits, and has no other`, async (t) => {
     assert.deepEqual(waits(await asked(() => call(client()))), [NONE]);
+    const pass = clock(t);
+    let ended = false;
+    let before;
+    let stop;
+    await asked(async (sent) => {
+      const answer = call(client()).finally(() => { ended = true; });
+      answer.catch(() => {});
+      while (sent.length === 0) await turn();
+      pass(24 * HOUR);
+      await turn();
+      before = ended;
+      stop();
+      return answer;
+    }, {}, (sent) => {
+      stop = () => (sent[0].handler.onResponseError ?? sent[0].handler.onError)
+        .call(sent[0].handler, ...(sent[0].handler.onResponseError ? [null] : []), new Error("nothing is sent"));
+      return true;
+    });
+    assert.equal(before, false);
+  });
+}
+
+// In a process of its own, with a `Headers` of the program's, so that nothing has made
+// Node's dispatcher before the first request. Undici itself tells what limits it was given.
+// Not every Node takes a proxy from the environment.
+for (const proxied of process.allowedNodeEnvironmentFlags.has("--use-env-proxy") ? [false, true] : [false]) {
+  test(`the first request of a program waits an hour, too${proxied ? ", through a proxy" : ""}`, async (t) => {
+    const paths = [];
+    const answer = (request, response) => { paths.push(request.url); response.writeHead(418).end("{}"); };
+    const server = createServer(answer).on("connect", (request, socket) => {
+      paths.push(request.url);
+      socket.write("HTTP/1.1 200 OK\r\n\r\n");
+      socket.once("data", () => socket.end("HTTP/1.1 418 No\r\ncontent-length: 2\r\n\r\n{}"));
+    });
+    await new Promise((ready) => { server.listen(0, "127.0.0.1", ready); });
+    t.after(() => { server.close(); server.closeAllConnections(); });
+    const address = `http://127.0.0.1:${server.address().port}`;
+    const program = `
+      import { subscribe } from "node:diagnostics_channel";
+      subscribe("undici:request:create", ({ request }) => {
+        if (request.path.endsWith("/messages")) console.log(request.headersTimeout, request.bodyTimeout);
+      });
+      class Headers extends Map {
+        constructor(given = {}) {
+          super();
+          for (const [name, value] of given[Symbol.iterator] ? given : Object.entries(given)) this.set(name, value);
+        }
+        get(name) { return super.get(name.toLowerCase()) ?? null; }
+        set(name, value) { return super.set(name.toLowerCase(), String(value)); }
+        has(name) { return super.has(name.toLowerCase()); }
+        delete(name) { return super.delete(name.toLowerCase()); }
+      }
+      Object.assign(globalThis, { Headers, FormData: class FormData {} });
+      const { TrustedRouter } = await import(${JSON.stringify(new URL("../dist/index.js", import.meta.url).href)});
+      const baseUrl = ${JSON.stringify(proxied ? "http://gateway.test/v1" : `${address}/v1`)};
+      const sdk = new TrustedRouter({ apiKey: "k", baseUrl, maxRetries: 0, telemetry: false });
+      console.log(Symbol.for("undici.globalDispatcher.${PLACE}") in globalThis);
+      for (const timeout of [undefined, 0]) {
+        await sdk.messages({ model: "m", messages: [], timeout }).catch((error) => console.log(error.statusCode));
+      }
+    `;
+    const env = { PATH: process.env.PATH, ...(proxied && { NODE_USE_ENV_PROXY: "1", HTTP_PROXY: address }) };
+    const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", program], { env });
+    assert.deepEqual(stdout.trim().split("\n"), [String(proxied), `${HOUR} ${HOUR}`, "418", "0 0", "418"]);
+    assert.ok(paths.length > 0);
   });
 }
 

@@ -741,6 +741,11 @@ function telemetrySink(ctx: TransportContext) {
 /** The functions that call Node's own fetch, and nothing else. */
 const nodesFetches = new WeakSet<object>();
 
+/** The source text of a function, whatever its own `toString` says. */
+function textOf(value: unknown): string {
+  return Function.prototype.toString.call(value);
+}
+
 /** How Node's own fetch begins, and how it reaches undici: up to Node 20.11, and later. */
 const NODES_FETCH = new RegExp(
   String.raw`^(async )?function fetch\(input, init = undefined\) \{` +
@@ -757,8 +762,10 @@ const NODES_FETCH = new RegExp(
  */
 export function clientFetch(fetchImpl: typeof fetch): typeof fetch {
   const call: typeof fetch = (input, init) => fetchImpl(input, init);
-  if (fetchImpl instanceof Function && NODES_FETCH.test(Function.prototype.toString.call(fetchImpl))) {
-    nodesFetches.add(call);
+  try {
+    if (fetchImpl instanceof Function && NODES_FETCH.test(textOf(fetchImpl))) nodesFetches.add(call);
+  } catch {
+    // It does not let itself be looked at, so it is not Node's.
   }
   return call;
 }
@@ -776,6 +783,15 @@ function kept(owner: object, name: string): unknown {
 }
 
 /**
+ * Whether it sends by undici's own `dispatch`, known by words in its text (the second
+ * ones are the `ProxyAgent`'s). One that a program put around that, for this agent or
+ * for all of its class, does not have them.
+ */
+function isBare(dispatcher: unknown): boolean {
+  return /handler must be an object|throwIfProxyAuthIsSent/.test(textOf((dispatcher as Dispatcher).dispatch));
+}
+
+/**
  * Whether undici made this dispatcher without an option for its connections, and
  * nothing is around it. Another agent, made now by the same class, is the measure.
  */
@@ -783,13 +799,12 @@ function isPlain(dispatcher: object): boolean {
   const kind: unknown = Object.getPrototypeOf(dispatcher);
   const { constructor: Kind } = kind as { constructor: new () => object };
   const parent: unknown = Object.getPrototypeOf(Kind);
-  if ((parent as { name?: unknown }).name !== "DispatcherBase") return false;
-  // Words of undici's own `dispatch`. One that a program put around it, for this
-  // agent or for all of them, does not have them.
-  if (!String((dispatcher as Dispatcher).dispatch).includes("handler must be an object")) return false;
-  // Node's own with NODE_USE_ENV_PROXY. It gives its options to each of its agents.
+  if ((parent as { name?: unknown }).name !== "DispatcherBase" || !isBare(dispatcher)) return false;
   if (Kind.name === "EnvHttpProxyAgent") {
-    return !(dispatcher as Dispatcher).interceptors && isPlain(kept(dispatcher, "no proxy agent") as object);
+    // Node's own with NODE_USE_ENV_PROXY. It gives its options to each of its agents.
+    const [direct, ...proxies] = ["no proxy agent", "http proxy agent", "https proxy agent"]
+      .map((name) => kept(dispatcher, name));
+    return !(dispatcher as Dispatcher).interceptors && proxies.every(isBare) && isPlain(direct as object);
   }
   if (Kind.name !== "Agent") return false;
   const measure = new Kind() as Dispatcher;
@@ -800,6 +815,14 @@ function isPlain(dispatcher: object): boolean {
     && options.every(([name, value]) => value === usual.get(name));
 }
 
+/** The dispatcher that Node's own fetch uses. There is none before undici's first use. */
+function nodesDispatcher(): Dispatcher | undefined {
+  const undici = Number.parseInt(process.versions.undici!, 10);
+  if (undici > 8) throw new Error("Not known yet.");
+  const own: unknown = Reflect.get(globalThis, Symbol.for(`undici.globalDispatcher.${undici === 8 ? 2 : 1}`));
+  return own as Dispatcher | undefined;
+}
+
 /**
  * Node's own fetch gives up after five minutes without a word of the response,
  * and takes no option against it but a dispatcher. This one sends with the
@@ -808,23 +831,19 @@ function isPlain(dispatcher: object): boolean {
  * with the limits that it has: then there is no option for fetch.
  */
 function patience(waitMs: number): { dispatcher: Dispatcher } | null {
-  let own: Dispatcher;
   try {
-    const undici = Number.parseInt(process.versions.undici ?? "", 10);
-    if (undici > 8) return null; // Not known yet.
-    const place = Symbol.for(`undici.globalDispatcher.${undici === 8 ? 2 : 1}`);
-    const global: unknown = Reflect.get(globalThis, place);
-    own = global as Dispatcher;
-    if (!isPlain(own)) return null;
+    const own = nodesDispatcher();
+    if (own !== undefined && !isPlain(own)) return null;
+    return {
+      dispatcher: {
+        // Without one yet, fetch has made its own by now.
+        dispatch: (options, handler) => (own ?? nodesDispatcher()!)
+          .dispatch({ ...options, headersTimeout: waitMs, bodyTimeout: waitMs }, handler),
+      },
+    };
   } catch {
     return null; // Not made by undici at all, or nothing here tells of Node.
   }
-  return {
-    dispatcher: {
-      dispatch: (options, handler) =>
-        own.dispatch({ ...options, headersTimeout: waitMs, bodyTimeout: waitMs }, handler),
-    },
-  };
 }
 
 /**
