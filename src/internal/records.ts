@@ -23,16 +23,17 @@ export function errorText(error: unknown): string {
 }
 
 /**
- * The options of these names that the program gave, but that a copy of them lacks (they
- * may come from a class, say). Each is read once then, here or for the copy. Taking them
- * out by name, beside a rest, does not do that: Node 20 and 22 may read a getter twice.
+ * The options of these names that the program gave (null is none), but that a copy of
+ * them lacks: they may come from a class, say. Each is read once then, here or for the
+ * copy. Taking them out by name, beside a rest, does not do that: Node 20 and 22 may
+ * read a getter twice.
  */
 export function leftBehind<T extends object, K extends keyof T>(options: T, copy: object, ...names: K[]): Partial<Pick<T, K>> {
   const found: Partial<Pick<T, K>> = {};
   for (const name of names) {
     if (Object.hasOwn(copy, name)) continue;
     const value = options[name];
-    if (value !== undefined) found[name] = value;
+    if (value != null) found[name] = value;
   }
   return found;
 }

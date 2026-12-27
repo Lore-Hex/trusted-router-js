@@ -592,7 +592,7 @@ export class TrustedRouter {
       workspaceId,
       idempotencyKey: idempotencyKey ?? newIdempotencyKey(),
       signal,
-      ...(timeout === undefined ? {} : { timeout }),
+      ...(timeout == null ? {} : { timeout }),
     }));
   }
 

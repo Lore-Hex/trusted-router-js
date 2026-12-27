@@ -32,6 +32,7 @@ const OTHERS = {
   rawRequest: (client, options) => client.rawRequest("POST", "/messages", { body: {}, ...options }),
   billingCheckout: (client, options) => client.billingCheckout({ amount: 25, ...options }),
   stablecoinCheckout: (client, options) => client.stablecoinCheckout({ amount: 25, ...options }),
+  exchangeOAuthKey: (client, options) => client.exchangeOAuthKey({ code: "c", ...options }),
 };
 
 new Headers(); // Node makes its dispatcher when the first part of fetch is used.
@@ -180,26 +181,6 @@ for (const [name, call] of Object.entries(ANSWERS)) {
     }
   });
 
-  for (const timeout of [300_000, 5_400_000]) {
-    test(`${name} ends when its timeout of ${timeout} ms does`, async (t) => {
-      const pass = clock(t);
-      let ended = false;
-      let before;
-      const seen = await asked(async (sent) => {
-        const answer = call(client(), { timeout }).finally(() => { ended = true; });
-        answer.catch(() => {});
-        while (sent.length === 0) await turn();
-        pass(timeout - 1);
-        await turn();
-        before = ended;
-        pass(1);
-        return answer;
-      }, {}, () => true);
-      assert.equal(before, false);
-      assert.deepEqual(waits(seen), [[0, 0]]);
-    });
-  }
-
   test(`${name} leaves a dispatcher that the program chose alone`, async () => {
     const theirs = [];
     const dispatch = (options) => { theirs.push(options); throw new Error("nothing is sent"); };
@@ -231,6 +212,11 @@ for (const [name, call] of Object.entries(ANSWERS)) {
       // Something that the program put around an agent, or a dispatcher of its own.
       [Object.assign(new Agent(), { dispatch: mimic(dispatch) }), true],
       [Object.assign(new Agent(), { dispatch }), true],
+      // It checks what it is given, as undici's own does.
+      [Object.assign(new Agent(), { dispatch(options, handler) {
+        if (!handler || typeof handler !== "object") throw new TypeError("handler must be an object");
+        return dispatch(options, handler);
+      } }), true],
       [around(new Agent()), true], // As undici's own `compose` does it.
       [new Routed(), true],
       [Object.assign(Object.create(null), { dispatch }), true],
@@ -249,6 +235,7 @@ for (const [name, call] of Object.entries(ANSWERS)) {
       const before = Object.getOwnPropertyDescriptor(kind, "dispatch");
       const { dispatch } = kind;
       kind.dispatch = function limited(options, handler) {
+        if (!handler || typeof handler !== "object") throw new TypeError("handler must be an object");
         return dispatch.call(this, { headersTimeout: 100, bodyTimeout: 200, ...options }, handler);
       };
       try {
@@ -554,24 +541,28 @@ for (const [name, call] of Object.entries(ANSWERS)) {
 }
 
 for (const [name, call] of Object.entries({ ...ANSWERS, ...OTHERS })) {
-  test(`${name} ends when its timeout does`, async (t) => {
-    const pass = clock(t);
-    const ended = [];
-    await asked(async (seen) => {
-      call(client(), { timeout: 10 }).catch((error) => { ended.push(error); });
-      while (seen.length === 0) await turn();
-      for (const wait of [9, 1]) {
-        pass(wait);
-        await turn();
-        ended.push(`${wait} ms more`);
-      }
-      throw new Error("nothing is sent");
-    }, {}, () => true);
-    assert.equal(ended.length, 3);
-    assert.equal(ended[0], "9 ms more");
-    assert.ok(ended[1] instanceof Error);
-  });
+  for (const timeout of [10, 300_000, 5_400_000]) {
+    test(`${name} ends when its timeout of ${timeout} ms does`, async (t) => {
+      const pass = clock(t);
+      const ended = [];
+      const seen = await asked(async (sent) => {
+        call(client(), { timeout }).catch((error) => { ended.push(error); });
+        while (sent.length === 0) await turn();
+        for (const wait of [timeout - 1, 1]) {
+          pass(wait);
+          await turn();
+          ended.push(`${wait} ms more`);
+        }
+        throw new Error("nothing is sent");
+      }, {}, () => true);
+      assert.equal(ended.length, 3);
+      assert.equal(ended[0], `${timeout - 1} ms more`);
+      assert.ok(ended[1] instanceof Error);
+      assert.deepEqual(waits(seen), [name in ANSWERS ? [0, 0] : NONE]);
+    });
+  }
 
+  if (name === "exchangeOAuthKey") continue; // It takes no signal.
   test(`${name} ends when its signal says so`, async () => {
     const reason = new Error("aborted: the program is done");
     const ended = [];
@@ -593,30 +584,21 @@ for (const [name, call] of Object.entries({ ...ANSWERS, ...OTHERS })) {
 }
 
 for (const [name, call] of Object.entries({ ...OTHERS, models: (client) => client.models() })) {
-  test(`${name} keeps the runtime's own limits, and has no other`, async (t) => {
-    for (const options of [{}, { timeout: 0 }, { timeout: 5_400_000 }]) {
-      assert.deepEqual(waits(await asked(() => call(client(), options))), [NONE]);
-    }
-    const pass = clock(t);
-    let ended = false;
-    let before;
-    let stop;
-    await asked(async (sent) => {
-      const answer = call(client()).finally(() => { ended = true; });
-      answer.catch(() => {});
-      while (sent.length === 0) await turn();
-      pass(24 * HOUR);
-      await turn();
-      before = ended;
-      stop();
-      return answer;
-    }, {}, (sent) => {
-      stop = () => (sent[0].handler.onResponseError ?? sent[0].handler.onError)
-        .call(sent[0].handler, ...(sent[0].handler.onResponseError ? [null] : []), new Error("nothing is sent"));
-      return true;
+  for (const options of [{}, { timeout: 0 }]) {
+    test(`${name} keeps the runtime's own limits, and has no other${"timeout" in options ? " with a timeout of 0" : ""}`, async (t) => {
+      const pass = clock(t);
+      let ended = false;
+      const seen = await asked(async (sent) => {
+        call(client(), options).catch(() => { ended = true; });
+        while (sent.length === 0) await turn();
+        pass(24 * HOUR);
+        await turn();
+        assert.equal(ended, false);
+        throw new Error("nothing is sent");
+      }, {}, () => true);
+      assert.deepEqual(waits(seen), [NONE]);
     });
-    assert.equal(before, false);
-  });
+  }
 }
 
 // In a process of its own, with a `Headers` of the program's, so that nothing has made
@@ -710,10 +692,10 @@ for (const name of ["billingCheckout", "stablecoinCheckout", "responsesInputToke
     }
     const sdk = new Limited({ apiKey: "k" });
     const { signal } = new AbortController();
-    for (const options of [{}, { timeout: undefined }, { timeout: 0, signal }]) await OTHERS[name](sdk, options);
+    for (const options of [{}, { timeout: undefined }, { timeout: null, signal: null }, { timeout: 0, signal }]) await OTHERS[name](sdk, options);
     // responsesInputTokens has always said that there is no signal.
     const none = name === "responsesInputTokens" ? null : "their own";
-    assert.deepEqual(seen, [[15_000, none], [15_000, none], [0, signal]]);
+    assert.deepEqual(seen, [[15_000, none], [15_000, none], [15_000, none], [0, signal]]);
   });
 }
 

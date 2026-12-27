@@ -429,13 +429,13 @@ Every chat method (and `request()` for ad-hoc paths) accepts:
 | `idempotencyKey` | Supplies the replay key; typed mutations auto-mint one when omitted, while generic `request()` does not |
 | `timeout` | Per-call timeout in milliseconds (uses `AbortController`) |
 
-Your runtime's `fetch` has limits of its own: on Node, five minutes without a byte. They hold beside a longer
-`timeout`, too, and also with `0`, which only is no limit of the SDK's. `messages()` and `responses()` are different,
-since they are not streamed: nothing arrives before the answer is complete, and the gateway allows an answer an hour.
-So on Node an attempt of these two may hear nothing for an hour, before the answer begins and again between its parts.
-A `timeout` that you give them counts instead, for the whole call with all its attempts, and `0` is no limit at all.
-The longest `timeout` is 2,147,483,647 ms, almost 25 days. `chatCompletions()` reads a stream for you, and a long
-answer needs nothing more there.
+Your runtime's `fetch` has limits of its own: on Node, five minutes for the headers of a response, and again between
+two parts of its body. They hold beside a longer `timeout`, too, and also with `0`, which only is no limit of the
+SDK's. `messages()` and `responses()` are different, since they are not streamed: nothing arrives before the answer is
+complete, and the gateway allows an answer an hour. So on Node both limits are an hour in each attempt of these two. A
+`timeout` that you give them counts instead, for the whole call with all its attempts, and `0` is no limit at all. The
+longest `timeout` is 2,147,483,647 ms, almost 25 days. `chatCompletions()` reads a stream for you, and a long answer
+needs nothing more there.
 
 That holds for Node's own `fetch` over an ordinary `Agent` of undici, or over an `EnvHttpProxyAgent`, as
 `NODE_USE_ENV_PROXY` puts one there: Node's, or one that you made without limits or other options for its connections.

@@ -64,8 +64,11 @@ const NODES_FETCH = new RegExp(
   String.raw`(\s*return lazyUndici\(\)\.fetch\(input, init\);\s*\}$|[^]*require\('internal/deps/undici/undici'\))`,
 );
 
-/** Words of undici's own `dispatch`, and of its `ProxyAgent`'s. One put around them does not have them. */
-const UNDICIS_DISPATCH = /handler must be an object|throwIfProxyAuthIsSent/;
+/** The classes of undici in which a `dispatch` is, and what only undici's own does there. */
+const UNDICIS_DISPATCH = new Map([
+  ["DispatcherBase", /ClientDestroyedError[^]*this\[k(Intercepted)?Dispatch\]\(opts, handler\)/],
+  ["ProxyAgent", /throwIfProxyAuthIsSent[^]*this\[kAgent\]\.dispatch\(/],
+]);
 
 /** What undici keeps in an object of its own, under a symbol of this name. */
 function kept(owner: object, name: string): unknown {
@@ -74,14 +77,17 @@ function kept(owner: object, name: string): unknown {
 }
 
 /**
- * Whether this sends by undici's own `dispatch`. A proxy or a getter is not even asked
- * for it: it may count that, as one does that gives each request to the next of several.
+ * Whether this sends by undici's own `dispatch`: not by one that the program put into the
+ * agent or into its class. A proxy or a getter is not even asked for it: it may count
+ * that, as one does that gives each request to the next of several.
  */
 function sendsAsUndici(dispatcher: Dispatcher): boolean {
   if (tools!.isProxy(dispatcher)) return false;
   let owner: unknown = dispatcher;
   while (!Object.hasOwn(owner as object, "dispatch")) owner = Object.getPrototypeOf(owner);
-  return UNDICIS_DISPATCH.test(tools!.textOf(Object.getOwnPropertyDescriptor(owner, "dispatch")!.value));
+  const { constructor: Kind } = owner as object;
+  const text = tools!.textOf(Object.getOwnPropertyDescriptor(owner, "dispatch")!.value);
+  return UNDICIS_DISPATCH.get(Kind.name)?.test(text) ?? false;
 }
 
 /**
