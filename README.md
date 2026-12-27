@@ -131,7 +131,13 @@ a hard routing requirement with an explicit model. Use `EU_MODEL` for the
 EU-focused routing pool:
 
 ```js
-import { ProviderPreferences } from "@lore-hex/trusted-router";
+import { ProviderPreferences, TrustedRouter } from "@lore-hex/trusted-router";
+import { policyFromTrustRelease } from "@lore-hex/trusted-router/attestation";
+
+// The explicit Confidential level needs Node and a policy that pins the gateway's
+// image. "Attestation verification" below says what the policy is for.
+const gatewayPolicy = await policyFromTrustRelease();
+const client = new TrustedRouter({ apiKey: "sk-tr-v1-...", gatewayPolicy });
 
 const response = await client.chatCompletions({
   model: "z-ai/glm-5.2",
@@ -575,11 +581,16 @@ the loop never converges.
 `client.batches` sends many requests as one job, for the gateway's four batch
 endpoints: `/v1/chat/completions`, `/v1/responses`, `/v1/messages` and
 `/v1/embeddings`. The first three also take [sealed Pool orders](#sealed-pool-orders).
-A batch is **sealed** unless you ask for an unsealed one. While the gateway does not
-take sealed batches from your account, the first attempt of a new `create` ends with
-`SealedBatchesNotTakenError`. After an attempt that had no answer, and for a stored
-body that is sent again, the same answer settles nothing, and the error is
-`SealedCreateUncertainError` (below).
+A batch is **sealed** unless you ask for an unsealed one.
+
+Sealed batches are end-to-end encrypted. The library encrypts each request on your
+machine. The gateway's attested enclave sends it, encrypted, to a confidential
+provider, and each answer comes back encrypted to a key that only you hold.
+
+While the gateway does not take sealed batches from your account, the first attempt of
+a new `create` ends with `SealedBatchesNotTakenError`. After an attempt that had no
+answer, and for a stored body that is sent again, the same answer settles nothing, and
+the error is `SealedCreateUncertainError` (below).
 
 Every batch says how it is protected, in its `sealed` field:
 
@@ -595,22 +606,33 @@ Every batch says how it is protected, in its `sealed` field:
 - `provider_native: true`: an unsealed batch that was uploaded to a model provider
   as a file to get the provider's batch price. Never set on a sealed batch.
 
-**What sealing protects, and what it does not.** The private half of the sealing
-key exists only inside attested gateway enclaves, and one enclave hands it only to
-another whose image is on the custody list. So nobody, the operator included, can
-read a sealed batch without first publishing a gateway release that does it. Three
-things stay as they are:
+**Who holds the sealing key.** Its private half exists only inside attested gateway
+enclaves, and one enclave hands it only to another whose image is on the custody list.
+So nobody, the operator included, can read a sealed batch without first publishing a
+gateway release that does it. If every enclave that holds the key stops and no
+hand-off to another can complete, the key is lost, and a batch that has not finished
+cannot be (`outcome` `"key_lost"`, below).
 
-- The provider that runs the model sees each request and its answer, as with any
-  other call. A model on a confidential route is the choice where that matters.
-- The gateway's operator sees what prices and routes the requests, as with any
-  other call: the API key that owns the batch, the endpoint, the number of requests
-  and their sizes, the timing, and for each request its model and fallback models,
-  its service tier, the names of the parameters that it uses, its kinds of input
-  (text or images, say), its routing wishes, the provider that was chosen, and the
-  estimated and counted tokens.
-- If every enclave that holds the key stops, the key is gone, and a batch that has
-  not finished cannot be (`outcome` `"key_lost"`, below).
+**By default, each sealed request goes to a confidential provider.** It runs the model
+on verified hardware and keeps nothing. The
+[model list](https://trustedrouter.com/models?filter=confidential) shows which models
+have one. If none of them can run a request's model, that request's answer is an error,
+and nothing is charged for it. For now, Privatemode gets no sealed request, and NEAR AI
+gets none for GLM 5.3 Flash.
+
+To allow other providers, set `provider.min_privacy` in the request's body:
+`provider: { min_privacy: "zdr" }` allows any that keeps nothing, and `"open"` in its
+place allows any at all. If a request goes to a provider that is not confidential, that
+provider sees the request and its answer, and TrustedRouter may be able to see them
+through its account with that provider. An embeddings request may set no other provider
+preference, and a sealed Pool order takes none.
+
+**What stays visible.** The gateway's operator sees what prices and routes the
+requests, as with any other call: a hash or tag that identifies the API key that owns
+the batch, the endpoint, the number of requests and their sizes, the timing, and for
+each request its model and fallback models, its service tier, the names of the
+parameters that it uses, its kinds of input (text or images, say), its routing wishes,
+the provider that was chosen, and the estimated and counted tokens.
 
 Sealed batches need Node 20 or later, because a job file needs a file system.
 **Making a new one needs three more packages**, which check the Sigstore
@@ -638,16 +660,16 @@ const again = await client.batches.open("orders-2026-12.sealed.json");
 ```
 
 **The job file is the job.** `create` writes it, and the sealed body beside it
-(`orders-2026-12.sealed.body`), before it sends the batch. For a result key that
-the library made, it holds the key's private seed in the clear: whoever has the
-file can read the answers, and without it nobody can. Keep it where your secrets
-live; the library never prints the seed and never puts it in an error. For a key
-that you pass in as `resultKey`, the job file keeps only its name and public half.
-On Linux and macOS both files are readable by you only (mode 0600). Windows does
-not keep that mode: there they take the access rules of their folder, so keep them
-in a folder only you can read. The Python and Go clients use the same file, so a
-job with an X25519 result key, as every job made here has, can be handed from one
-client to another.
+(`orders-2026-12.sealed.body`), before it sends the batch. For a result key that the
+library made, it holds the key's private seed in the clear: whoever has the file can
+read the answers, and without it nobody can. Keep it where your secrets live; the
+library never prints the seed and never puts it in an error. For a key that you pass
+in as `resultKey`, the job file keeps only its name and public half. The job file also
+lists your custom ids in plain text, unless you pass `keepCustomIds: false`. On Linux
+and macOS both files are readable by you only (mode 0600). Windows does not keep that
+mode: there they take the access rules of their folder, so keep them in a folder only
+you can read. The Python and Go clients use the same file, so a job with an X25519
+result key, as every job made here has, can be handed from one client to another.
 
 Let one program at a time work on a job file. Each change is made to what the file
 says at that moment, so an acceptance or a receipt that another program saved is
@@ -687,16 +709,21 @@ What each call checks before it returns anything:
 - `verify(bytes)` makes those checks, without the network, on the answer to a read
   that you saved as it came.
 
-A create whose outcome is not known (no answer, one that cannot be read or does not
-verify, a `429`, a `5xx`) is sent again, the same bytes, while another attempt fits
-in `timeout` milliseconds: 300,000 for a create and 60,000 for a read unless you
-say otherwise. The first attempt is always made, and one under way is not cut short.
-The library never seals the same requests a second time by itself. If the outcome
-stays unknown, `SealedCreateUncertainError` says that **the batch may exist**, and
-both files stay. `signal` ends a call at once, whatever it waits for, with its own
-reason, and the library sends nothing more for it. (An update of the Sigstore root
-that is under way goes on, since all calls share it.) A create that had gone out by
-then may exist too, and its files stay. Then
+A create is sent again, the same bytes, while its outcome is not known and another
+attempt fits in `timeout` milliseconds: 300,000 for a create and 60,000 for a read
+unless you say otherwise. That is so after no answer, a `429`, a `5xx`, a `200` or `202`
+without a receipt that verifies, and some `409` answers: one with a body over 4,096
+bytes, one without an error code that the library can read, one with the code
+`sealing_key_unknown`, and one with the code `sealing_key_expired` in which no refusal
+verifies. Any other `409` ends the create. After a refusal that verifies, the library
+first looks for the batch by its ID, since an earlier attempt may have got through. The
+first attempt is always made, and one under way is not cut short. The library never
+seals the same requests a second time by itself. If the outcome stays unknown,
+`SealedCreateUncertainError` says that **the batch may exist**, and both files stay.
+`signal` ends a call at once, whatever it waits for, with its own reason, and the
+library sends nothing more for it. (An update of the Sigstore root that is under way
+goes on, since all calls share it.) A create that had gone out by then may exist too,
+and its files stay. Then
 
 - `create({ jobFile })` alone sends the stored body again,
 - `refresh()` of the opened job looks for the batch, or
@@ -786,8 +813,8 @@ console.log(await client.batches.retrieveUnsealed(batch.id));
 
 ### Sealed Pool orders
 
-With a `pool`, a sealed batch is an order in TrustedRouter's Pool: it waits for
-capacity at your price, and runs on confidential providers only. The
+With a `pool`, a sealed batch is an end-to-end encrypted order in TrustedRouter's
+Pool: it waits for capacity at your price, and runs on confidential providers only. The
 [Pool page](https://trustedrouter.com/docs/pool#sealed-pool) has all the terms, and
 says what a Pool batch may contain. For a request that it may not contain, `create`
 refuses the whole batch. If the signed detail can be opened, that is a
@@ -854,13 +881,14 @@ request:
   charge can then be given back (below).
 - `failed`: the gateway recorded a refusal, and every request gets the code of that
   refusal: `pool_insufficient_balance` if it was for too little credit,
-  `key_window_limit_exceeded` if it was for a daily, weekly or monthly limit of the key,
-  `key_limit_exceeded` if it was for the key's total limit. `create` checks none of
-  these. The daily, weekly and monthly limits are checked before the total one, so you
-  get their code even if the hold (below) is above what is left of both. If the gateway
-  first records that the time to place the order is over (one hour from the create, or
-  `finish_within` if that is shorter), the job ends as `expired`. None of this costs
-  anything.
+  `key_window_limit_exceeded` if it was for a daily, weekly or monthly limit of the
+  key, `key_limit_exceeded` if it was for the key's total limit, and `pool_key_capped`
+  if Pool could not hold orders against the key's limits at that time. `create` checks
+  none of these. The daily, weekly and monthly limits are checked before the total
+  one, so you get their code even if the hold (below) is above what is left of both.
+  If the gateway first records that the time to place the order is over (one hour from
+  the create, or `finish_within` if that is shorter), the job ends as `expired`. None
+  of this costs anything.
 
 An order runs for at most `finish_within` and 25 hours, counted from the create. The
 summary normally comes right after the order's end, and later if the gateway was
@@ -878,8 +906,7 @@ fail.
 What stays visible to TrustedRouter is as for every sealed batch (above). Besides
 that, the exchange, which matches the orders, sees the grade, your `max_price` and
 `finish_within`, and for each request the length of its body in bytes and its output
-cap. It never sees the requests. The provider that runs a request sees that request
-and its answer. Privatemode gets none for now.
+cap. It never sees the requests. For now, Privatemode gets none.
 
 Save the results early. Reading ends 25 days after `endedAt`, and `endedAt` can lie
 before you could first read them.
