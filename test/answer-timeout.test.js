@@ -152,16 +152,18 @@ for (const [name, call] of Object.entries(ANSWERS)) {
     test(`${name} ends when its timeout of ${timeout} ms does`, async (t) => {
       const pass = clock(t);
       let ended = false;
+      let before;
       const seen = await asked(async (sent) => {
         const answer = call(client(), { timeout }).finally(() => { ended = true; });
         answer.catch(() => {});
         while (sent.length === 0) await turn();
         pass(timeout - 1);
         await turn();
-        assert.equal(ended, false);
+        before = ended;
         pass(1);
         return answer;
       }, {}, () => true);
+      assert.equal(before, false);
       assert.deepEqual(waits(seen), [[0, 0]]);
     });
   }
@@ -199,6 +201,38 @@ for (const [name, call] of Object.entries(ANSWERS)) {
       assert.deepEqual(waits([...seen, ...theirs.splice(0)]), [expected]);
       if (seen.length > 0) assert.equal(seen[0].by, dispatcher);
     }
+  });
+
+  test(`${name} leaves an agent alone that something was put around later`, async () => {
+    const agent = new Agent();
+    // Up to undici 6, a list that the program may change.
+    if (!Array.isArray(agent.interceptors)) agent.interceptors = [];
+    agent.interceptors.push((dispatch) => (options, handler) => dispatch({ headersTimeout: 20, ...options }, handler));
+    assert.deepEqual(waits(await asked(() => call(client()), { [PLACE]: agent })), [NONE]);
+  });
+
+  test(`${name} takes the dispatcher that a program's own class adds`, async () => {
+    const proxy = new Agent({ connections: 1 });
+    class Proxied extends TrustedRouter {
+      request(method, path, init = {}) { return super.request(method, path, { ...init, dispatcher: proxy }); }
+    }
+    const sdk = new Proxied({ apiKey: "k", baseUrl: "http://gateway.test/v1", maxRetries: 0 });
+    const seen = await asked(() => call(sdk));
+    assert.deepEqual(waits(seen), [NONE]);
+    assert.equal(seen[0].by, proxy);
+  });
+
+  test(`${name} works where nothing tells of Node`, async () => {
+    const { process } = globalThis;
+    const sdk = client();
+    let seen;
+    try {
+      delete globalThis.process;
+      seen = await asked(() => call(sdk));
+    } finally {
+      globalThis.process = process;
+    }
+    assert.deepEqual(waits(seen), [NONE]);
   });
 
   test(`${name} waits for a proxy that the environment names`, async () => {
@@ -286,13 +320,19 @@ for (const [name, call] of Object.entries({
 })) {
   test(`${name} ends when its timeout does`, async (t) => {
     const pass = clock(t);
+    let ended = false;
+    let before;
     await asked(async (seen) => {
-      const answer = call(client(), { timeout: 10 });
+      const answer = call(client(), { timeout: 10 }).finally(() => { ended = true; });
       answer.catch(() => {});
       while (seen.length === 0) await turn();
-      pass(10);
+      pass(9);
+      await turn();
+      before = ended;
+      pass(1);
       return answer;
     }, {}, () => true);
+    assert.equal(before, false);
   });
 }
 
@@ -304,16 +344,16 @@ for (const [name, call] of Object.entries(OTHERS)) {
 
 for (const checkout of ["billingCheckout", "stablecoinCheckout"]) {
   test(`${checkout} ends when its signal says so`, async () => {
-    const reason = new Error("the program is done");
+    const reason = new Error("aborted: the program is done");
     const stop = new AbortController();
     let ended;
     await asked(async (seen) => {
       const answer = client()[checkout]({ amount: 25, signal: stop.signal });
-      ended = assert.rejects(answer, (error) => error === reason);
+      answer.catch((error) => { ended = error; });
       while (seen.length === 0) await turn();
       stop.abort(reason);
-      await ended;
-      throw new Error("nothing is sent");
+      return answer;
     }, {}, () => true);
+    assert.equal(ended, reason);
   });
 }

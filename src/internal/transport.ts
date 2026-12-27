@@ -760,7 +760,11 @@ export function clientFetch(fetchImpl: typeof fetch): typeof fetch {
   return call;
 }
 
-interface Dispatcher { dispatch(options: object, handler: object): unknown }
+interface Dispatcher {
+  dispatch(options: object, handler: object): unknown;
+  /** Up to undici 6, what is around its `dispatch`. */
+  interceptors?: unknown[];
+}
 
 /** What undici keeps in an object of its own, under a symbol of this name. */
 function kept(owner: object, name: string): unknown {
@@ -781,10 +785,11 @@ function isPlain(dispatcher: object): boolean {
   // Node's own with NODE_USE_ENV_PROXY. It gives its options to each of its agents.
   if (Kind.name === "EnvHttpProxyAgent") return isPlain(kept(dispatcher, "no proxy agent") as object);
   if (Kind.name !== "Agent") return false;
-  const measure = new Kind();
+  const measure = new Kind() as Dispatcher;
   const options = Object.entries(kept(dispatcher, "options") as object);
   const usual = new Map(Object.entries(kept(measure, "options") as object));
   return kept(dispatcher, "factory") === kept(measure, "factory")
+    && String((dispatcher as Dispatcher).interceptors) === String(measure.interceptors)
     && options.every(([name, value]) => value === usual.get(name));
 }
 
@@ -796,15 +801,16 @@ function isPlain(dispatcher: object): boolean {
  * with the limits that it has: then there is no option for fetch.
  */
 function patience(waitMs: number): { dispatcher: Dispatcher } | null {
-  const undici = Number.parseInt(process.versions.undici ?? "", 10);
-  if (undici > 8) return null; // Not known yet.
-  const place = Symbol.for(`undici.globalDispatcher.${undici === 8 ? 2 : 1}`);
-  const global: unknown = Reflect.get(globalThis, place);
-  const own = global as Dispatcher;
+  let own: Dispatcher;
   try {
+    const undici = Number.parseInt(process.versions.undici ?? "", 10);
+    if (undici > 8) return null; // Not known yet.
+    const place = Symbol.for(`undici.globalDispatcher.${undici === 8 ? 2 : 1}`);
+    const global: unknown = Reflect.get(globalThis, place);
+    own = global as Dispatcher;
     if (!isPlain(own)) return null;
   } catch {
-    return null; // Not made by undici at all.
+    return null; // Not made by undici at all, or nothing here tells of Node.
   }
   return {
     dispatcher: {
@@ -1030,7 +1036,8 @@ export async function performRequest(ctx: TransportContext, method: string, path
       if (_wholeAnswer) {
         // With a `timeout` of the caller, the operation's own timer is the limit; 0 is none.
         const waitMs = timeout === null || Number.isNaN(timeout) ? DEFAULT_ANSWER_TIMEOUT_MS : 0;
-        const patient = !ctx.gatewayPolicy && nodesFetches.has(ctx.fetch) ? patience(waitMs) : null;
+        const ours = !ctx.gatewayPolicy && nodesFetches.has(ctx.fetch) && !("dispatcher" in rest);
+        const patient = ours ? patience(waitMs) : null;
         Object.assign(fetchInit, patient);
         recorder?.onSilenceLimit(patient === null ? 0 : waitMs);
       }

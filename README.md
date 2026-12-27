@@ -431,8 +431,9 @@ Every chat method (and `request()` for ad-hoc paths) accepts:
 
 Without a `timeout`, the limits of your runtime's `fetch` hold: on Node, five minutes without a byte.
 `messages()` and `responses()` are not streamed: nothing arrives before the answer is complete, and the gateway
-allows an answer an hour. So on Node they may wait an hour, or as long as the `timeout` that you give; `0` is
-no limit. `chatCompletions()` reads a stream for you, and a long answer needs nothing more there.
+allows an answer an hour. So on Node each attempt may wait an hour. A `timeout` that you give is the limit of the
+whole call instead, with all its attempts; `0` is no limit. `chatCompletions()` reads a stream for you, and a long
+answer needs nothing more there.
 
 That holds for Node's own `fetch` over an ordinary `Agent` of undici, as Node has it, or an `EnvHttpProxyAgent`, as
 with `NODE_USE_ENV_PROXY`, whichever proxies it names. Whatever else your program puts in their place keeps its
