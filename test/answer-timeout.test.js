@@ -1,5 +1,5 @@
-// How long Node's own fetch may wait for each call. Its dispatcher is replaced by one that
-// notes what it is asked and sends nothing.
+// How long Node's own fetch may wait for each call. The agents of Node's undici note what
+// they are asked and send nothing.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { setImmediate as turn } from "node:timers/promises";
@@ -30,40 +30,42 @@ const placeOf = (place) => Symbol.for(`undici.globalDispatcher.${place}`);
 /** Where Node's own fetch looks for its dispatcher, and the other place that an undici may use. */
 const PLACE = Number.parseInt(process.versions.undici, 10) >= 8 ? 2 : 1;
 const OTHER = 3 - PLACE;
-const { constructor: Agent } = globalThis[placeOf(PLACE)];
-
-/** An agent of undici that notes what it is asked and fails as `end` says. */
-function noting(seen, own = new Agent(), end = () => { throw new Error("nothing is sent"); }) {
-  own.dispatch = function dispatch(options) {
-    assert.equal(this, own);
-    seen.push(options);
-    return end();
-  };
-  return own;
-}
+const own = globalThis[placeOf(PLACE)];
+const { constructor: Agent } = own;
+/** What an agent inherits its `dispatch` from. */
+let base = Agent.prototype;
+while (!Object.hasOwn(base, "dispatch")) base = Object.getPrototypeOf(base);
 
 /** Runs the body with these dispatchers in the two places. */
 async function withDispatchers(dispatchers, body) {
   const before = [1, 2].map((place) => globalThis[placeOf(place)]);
-  const put = (place, dispatcher) => {
-    if (dispatcher === undefined) delete globalThis[placeOf(place)];
-    else globalThis[placeOf(place)] = dispatcher;
-  };
-  // Node's own cannot be deleted, but another value can take its place.
-  const all = { [PLACE]: before[PLACE - 1], [OTHER]: {}, ...dispatchers };
   try {
-    for (const place of [1, 2]) put(place, all[place]);
+    for (const [place, dispatcher] of Object.entries(dispatchers)) globalThis[placeOf(place)] = dispatcher;
     return await body();
   } finally {
-    for (const place of [1, 2]) put(place, before[place - 1]);
+    for (const place of [1, 2]) {
+      if (before[place - 1] === undefined) delete globalThis[placeOf(place)];
+      else globalThis[placeOf(place)] = before[place - 1];
+    }
   }
 }
 
-/** Makes the call, and gives what the dispatcher that fetch uses was asked. */
-async function asked(call, own, end) {
+/**
+ * Makes the call, and gives what each dispatcher was asked. Every agent of Node's undici
+ * notes that and ends as `end` says.
+ */
+async function asked(call, dispatchers = {}, end = () => { throw new Error("nothing is sent"); }) {
   const seen = [];
-  await withDispatchers({ [PLACE]: noting(seen, own, end) }, () => (
-    assert.rejects(call(), /nothing is sent|fetch failed|aborted/i)));
+  const { dispatch } = base;
+  base.dispatch = function note(options) {
+    seen.push({ by: this, ...options });
+    return end(seen);
+  };
+  try {
+    await withDispatchers(dispatchers, () => assert.rejects(call(seen), /nothing is sent|fetch failed|aborted/i));
+  } finally {
+    base.dispatch = dispatch;
+  }
   return seen;
 }
 
@@ -106,10 +108,11 @@ async function withGlobalFetch(fetch, body) {
   }
 }
 
-test("this Node keeps its dispatcher where the SDK looks for it", async () => {
+const waits = (seen) => seen.map((one) => [one.headersTimeout, one.bodyTimeout]);
+const NONE = [undefined, undefined]; // The request says nothing: the dispatcher's own limits count.
+
+test("the constants", () => {
   assert.equal(DEFAULT_ANSWER_TIMEOUT_MS, HOUR);
-  assert.equal(client().usesNodesFetch, true);
-  assert.equal((await asked(() => fetch("http://gateway.test/"))).length, 1);
 });
 
 for (const [name, call] of Object.entries(ANSWERS)) {
@@ -119,9 +122,8 @@ for (const [name, call] of Object.entries(ANSWERS)) {
       [{ timeout: 3_000_000 }, 0], [{ timeout: 300_000 }, 0], [{ timeout: 0 }, 0],
     ]) {
       const seen = await asked(() => call(client(), options));
-      assert.equal(seen.length, 1);
-      assert.equal(seen[0].headersTimeout, wait);
-      assert.equal(seen[0].bodyTimeout, wait);
+      assert.deepEqual(waits(seen), [[wait, wait]]);
+      assert.equal(seen[0].by, own);
       assert.equal(seen[0].path, `/v1/${name}`);
       assert.equal(seen[0].method, "POST");
     }
@@ -131,7 +133,6 @@ for (const [name, call] of Object.entries(ANSWERS)) {
     const pass = clock(t);
     for (const [options, wait] of [[{}, HOUR], [{ timeout: 0 }, 0]]) {
       let ended = false;
-      const attempt = () => { pass(HOUR - 1); throw new Error("nothing is sent"); };
       const seen = await asked(async () => {
         const answer = call(client({ maxRetries: 2 }), options).finally(() => { ended = true; });
         answer.catch(() => {});
@@ -140,109 +141,128 @@ for (const [name, call] of Object.entries(ANSWERS)) {
           pass(1_000); // The waits between the attempts.
         }
         return answer;
-      }, new Agent(), attempt);
-      assert.deepEqual(seen.map((one) => [one.headersTimeout, one.bodyTimeout]), Array(3).fill([wait, wait]));
+      }, {}, () => { pass(HOUR - 1); throw new Error("nothing is sent"); });
+      assert.deepEqual(waits(seen), Array(3).fill([wait, wait]));
     }
   });
 
-  test(`${name} ends when its timeout does`, async (t) => {
-    const pass = clock(t);
-    let ended = false;
-    const seen = [];
-    await withDispatchers({ [PLACE]: noting(seen, new Agent(), () => true) }, async () => {
-      const answer = assert.rejects(call(client(), { timeout: 300_000 }), { name: "AbortError" }).then(() => { ended = true; });
-      while (seen.length === 0) await turn();
-      pass(299_999);
-      await turn();
-      assert.equal(ended, false);
-      pass(1);
-      await answer;
+  for (const timeout of [300_000, 5_400_000]) {
+    test(`${name} ends when its timeout of ${timeout} ms does`, async (t) => {
+      const pass = clock(t);
+      let ended = false;
+      await asked(async (seen) => {
+        const answer = call(client(), { timeout }).finally(() => { ended = true; });
+        answer.catch(() => {});
+        while (seen.length === 0) await turn();
+        pass(timeout - 1);
+        await turn();
+        assert.equal(ended, false);
+        pass(1);
+        return answer;
+      }, {}, () => true);
     });
+  }
+
+  test(`${name} leaves a dispatcher that the program chose alone`, async () => {
+    const theirs = [];
+    const dispatch = (options) => { theirs.push(options); throw new Error("nothing is sent"); };
+    class Slow extends Agent {}
+    for (const [dispatcher, expected] of [
+      [new Agent(), [HOUR, HOUR]],
+      [new Agent({ headersTimeout: 100 }), NONE],
+      [new Agent({ bodyTimeout: 0 }), NONE],
+      [new Agent({ connections: 1 }), NONE],
+      [new Agent({ factory: (origin, options) => new Agent(origin, options) }), NONE],
+      [new Slow(), NONE],
+      // Something that the program put around an agent, or a dispatcher of its own.
+      [Object.assign(new Agent(), { dispatch }), NONE],
+      [Object.assign(Object.create(null), { dispatch }), NONE],
+      [{ dispatch, isMockActive: true }, NONE],
+    ]) {
+      const seen = await asked(() => call(client()), { [PLACE]: dispatcher });
+      assert.deepEqual(waits([...seen, ...theirs.splice(0)]), [expected]);
+      if (seen.length > 0) assert.equal(seen[0].by, dispatcher);
+    }
   });
 
-  test(`${name} leaves the limits of the program's own dispatcher`, async () => {
-    const proxied = (options) => ({ [Symbol("http proxy agent")]: new Agent(options) });
-    for (const make of [(options) => new Agent(options), proxied]) {
-      for (const options of [{ headersTimeout: 100, bodyTimeout: 200 }, { headersTimeout: 100 }, { bodyTimeout: 0 }, {}]) {
-        const [seen] = await asked(() => call(client()), make(options));
-        // What was given to the agent stays with it: the request says nothing of it.
-        assert.equal(seen.headersTimeout, "headersTimeout" in options ? undefined : HOUR);
-        assert.equal(seen.bodyTimeout, "bodyTimeout" in options ? undefined : HOUR);
-      }
-      const [seen] = await asked(() => call(client(), { timeout: 5_000 }), make({ headersTimeout: 100 }));
-      assert.equal(seen.headersTimeout, undefined);
-      assert.equal(seen.bodyTimeout, 0);
+  test(`${name} waits for a proxy that the environment names`, async () => {
+    class EnvHttpProxyAgent extends Agent {}
+    for (const [options, expected] of [[undefined, [HOUR, HOUR]], [{ headersTimeout: 100 }, NONE]]) {
+      const dispatcher = Object.assign(new EnvHttpProxyAgent(), { [Symbol("no proxy agent")]: new Agent(options) });
+      assert.deepEqual(waits(await asked(() => call(client()), { [PLACE]: dispatcher })), [expected]);
     }
-    // A dispatcher of another kind does not show its limits, so it keeps them.
-    const [seen] = await asked(() => call(client()), {});
-    assert.equal(seen.headersTimeout, undefined);
-    assert.equal(seen.bodyTimeout, undefined);
   });
 
   test(`${name} looks at the dispatcher that Node uses, not at one beside it`, async () => {
-    class Dispatcher1Wrapper {}
-    for (const [own, headers] of [[new Agent(), HOUR], [new Dispatcher1Wrapper(), undefined]]) {
-      const seen = [];
-      // An undici 8 of the program wraps its agent for the fetch of an older Node. The
-      // other place says nothing about any other dispatcher.
-      await withDispatchers({
-        [PLACE]: noting(seen, own),
-        [OTHER]: noting([], new Agent({ headersTimeout: 100 })),
-      }, () => assert.rejects(call(client())));
-      assert.equal(seen.length, 1);
-      assert.equal(seen[0].headersTimeout, headers);
-      if (PLACE === 1) assert.equal(seen[0].bodyTimeout, HOUR);
+    const limited = new Agent({ headersTimeout: 100 });
+    assert.deepEqual(waits(await asked(() => call(client()), { [OTHER]: limited })), [[HOUR, HOUR]]);
+    // An undici 8 that the program imports wraps its agent for the fetch of an older Node.
+    class Dispatcher1Wrapper extends Agent {}
+    const wrapper = new Dispatcher1Wrapper();
+    for (const [wrapped, expected] of [[new Agent(), PLACE === 1 ? [HOUR, HOUR] : NONE], [limited, NONE]]) {
+      const seen = await asked(() => call(client()), { [OTHER]: wrapped, [PLACE]: wrapper });
+      assert.deepEqual(waits(seen), [expected]);
+      assert.equal(seen[0].by, wrapper);
     }
-  });
-
-  test(`${name} gives an undici MockAgent the body as text`, async () => {
-    const [plain] = await asked(() => call(client()));
-    assert.notEqual(typeof plain.body, "string");
-    const [mocked] = await asked(() => call(client()), { isMockActive: true });
-    assert.equal(JSON.parse(mocked.body).model, "m");
   });
 
   test(`${name} leaves a fetch that is not Node's own alone`, async () => {
     const native = globalThis.fetch;
-    const proxy = [];
-    const seen = [];
-    const dispatcher = noting(proxy);
-    const throughProxy = (url, init) => native(url, { dispatcher, ...init });
-    await withDispatchers({ [PLACE]: noting(seen) }, async () => {
-      await assert.rejects(call(client({ fetchImpl: throughProxy })));
-      globalThis.fetch = throughProxy;
+    const proxy = new Agent({ connections: 1 });
+    const throughProxy = (url, init) => native(url, { dispatcher: proxy, ...init });
+    const later = client();
+    later.fetch = throughProxy;
+    for (const make of [
+      () => client({ fetchImpl: throughProxy }),
+      () => later,
+      () => { globalThis.fetch = throughProxy; return client(); },
+      () => { globalThis.fetch = throughProxy; return client({ fetchImpl: globalThis.fetch }); },
+    ]) {
       try {
-        await assert.rejects(call(client()));
-        await assert.rejects(call(client({ fetchImpl: globalThis.fetch })));
+        const seen = await asked(() => call(make()));
+        assert.deepEqual(waits(seen), [NONE]);
+        assert.equal(seen[0].by, proxy);
       } finally {
         globalThis.fetch = native;
       }
-      assert.equal(proxy.length, 3);
-      assert.equal(seen.length, 0);
-      await assert.rejects(call(client({ fetchImpl: native })));
-      assert.equal(seen[0].headersTimeout, HOUR);
-    });
-    // Without a dispatcher where it is expected, Node's fetch gets nothing.
-    await withDispatchers({ [PLACE]: {} }, () => assert.rejects(call(client())));
+    }
+    assert.deepEqual(waits(await asked(() => call(client({ fetchImpl: native })))), [[HOUR, HOUR]]);
+  });
+
+  test(`${name} tells telemetry how long it waited`, async () => {
+    for (const [options, dispatcher, limit] of [
+      [{}, own, HOUR], [{ timeout: 0 }, own, null], [{}, new Agent({ headersTimeout: 100 }), null],
+    ]) {
+      const events = [];
+      const sdk = client({ telemetry: true });
+      sdk._telemetrySinkOrStart = () => ({ onRequest: (event) => { events.push(event); } });
+      await asked(() => call(sdk, options), { [PLACE]: dispatcher }, () => {
+        throw Object.assign(new Error("nothing is sent"), { name: "HeadersTimeoutError", code: "UND_ERR_HEADERS_TIMEOUT" });
+      });
+      assert.deepEqual(events.map((event) => event.configured_timeout_ms), [limit]);
+    }
   });
 }
 
-test("responsesInputTokens ends when its timeout does", async (t) => {
-  const pass = clock(t);
-  const seen = [];
-  await withDispatchers({ [PLACE]: noting(seen, new Agent(), () => true) }, async () => {
-    const answer = assert.rejects(OTHERS.responsesInputTokens(client(), { timeout: 10 }), { name: "AbortError" });
-    while (seen.length === 0) await turn();
-    pass(10);
-    await answer;
+for (const [name, call] of Object.entries({
+  responsesInputTokens: OTHERS.responsesInputTokens,
+  billingCheckout: (sdk, options) => sdk.billingCheckout({ amount: 25, ...options }),
+  stablecoinCheckout: (sdk, options) => sdk.stablecoinCheckout({ amount: 25, ...options }),
+})) {
+  test(`${name} ends when its timeout does`, async (t) => {
+    const pass = clock(t);
+    await asked(async (seen) => {
+      const answer = call(client(), { timeout: 10 });
+      answer.catch(() => {});
+      while (seen.length === 0) await turn();
+      pass(10);
+      return answer;
+    }, {}, () => true);
   });
-});
+}
 
 for (const [name, call] of Object.entries(OTHERS)) {
   test(`${name} keeps the runtime's own limits`, async () => {
-    const seen = await asked(() => call(client()));
-    assert.equal(seen.length, 1);
-    assert.equal(seen[0].headersTimeout, undefined);
-    assert.equal(seen[0].bodyTimeout, undefined);
+    assert.deepEqual(waits(await asked(() => call(client()))), [NONE]);
   });
 }

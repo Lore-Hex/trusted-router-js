@@ -47,7 +47,7 @@ import { collectCompletion, iterSseChunks, iterSseEvents } from "./internal/sse.
 import { resolveTelemetryEnabled } from "./internal/telemetry.js";
 import {
   baseUrls as inferenceBaseUrls,
-  isNodesFetch,
+  clientFetch,
   metadataGetHeaders,
   newIdempotencyKey,
   parseRetryAfter,
@@ -99,8 +99,6 @@ export class TrustedRouter {
   declare controlBaseUrl: string;
   declare workspaceId: string | null;
   declare fetch: TrustedRouterFetch;
-  /** Whether `fetch` is Node's own, not one that the program gave or put in its place. */
-  declare readonly usesNodesFetch: boolean;
   declare defaultHeaders: Record<string, string>;
   declare maxRetries: number;
   declare regionalFailover: boolean;
@@ -163,11 +161,7 @@ export class TrustedRouter {
       "",
     );
     this.workspaceId = workspaceId;
-    // Call fetchImpl as a plain function, never as a method of this client:
-    // a browser's native fetch throws "Illegal invocation" when its receiver
-    // is not the global object.
-    this.fetch = (input, init) => fetchImpl(input, init);
-    this.usesNodesFetch = isNodesFetch(fetchImpl);
+    this.fetch = clientFetch(fetchImpl);
     if (gatewayPolicy) this.gatewayPolicy = structuredClone(gatewayPolicy);
     this.defaultHeaders = headers;
     this.maxRetries = Math.max(0, Number.isFinite(maxRetries) ? maxRetries : 0);
@@ -676,6 +670,8 @@ export class TrustedRouter {
     successUrl = null,
     cancelUrl = null,
     idempotencyKey = null,
+    timeout = null,
+    signal = null,
   }: BillingCheckoutRequest = EMPTY_BILLINGCHECKOUTREQUEST): Promise<Record<string, unknown>> {
     const body: Record<string, unknown> = { amount };
     if (paymentMethod !== null) body.payment_method = paymentMethod;
@@ -686,6 +682,8 @@ export class TrustedRouter {
       body,
       idempotencyKey,
       workspaceId,
+      timeout,
+      signal,
     });
   }
 

@@ -5,11 +5,12 @@
 - On Node, `messages()` and `responses()` wait up to an hour for their answer. They gave up after five minutes,
   the limit of Node's own `fetch`, though the gateway allows an answer an hour, and nothing of it arrives before
   it is complete. A longer `timeout` that you give these two now counts too, and `timeout: 0` is no limit; Node's
-  five minutes ended the call before. This holds for Node's own `fetch`: one of your own keeps its limits, and so
-  does every other runtime, and a global dispatcher of undici keeps those that you gave it (see "Per-call extras"
-  in the README). `chatCompletions()` and `fusion()` read a stream, so a long answer never needed more there. The
-  new `DEFAULT_ANSWER_TIMEOUT_MS` is the hour.
-- `responsesInputTokens()` obeys its `timeout`, which it ignored.
+  five minutes ended the call before. This holds for Node's own `fetch` with its own connections: a `fetch` or a
+  global dispatcher of undici that you put in their place keeps its limits, and so does every other runtime (see
+  "Per-call extras" in the README). `chatCompletions()` and `fusion()` read a stream, so a long answer never needed
+  more there. The new `DEFAULT_ANSWER_TIMEOUT_MS` is the hour.
+- `responsesInputTokens()`, `billingCheckout()` and `stablecoinCheckout()` obey their `timeout`, and the two
+  checkouts their `signal`. They ignored them.
 - TypeScript now reports `minPrivacy`, `maxPrice`, `allowFallbacks`, `requireParameters` and `dataCollection` in
   a simple `provider` object for `embeddings()`, and a `ProviderPreferencesOptions` that is given there directly.
   The API refuses requests with these names, though the type allowed them. Give

@@ -99,7 +99,6 @@ interface HeaderOptions {
 export interface TransportContext {
   gatewayPolicy?: import("../attestation.js").AttestationPolicy;
   fetch: typeof globalThis.fetch;
-  usesNodesFetch?: boolean;
   defaultHeaders: HeadersInit;
   apiKey: string | null;
   workspaceId: string | null;
@@ -739,68 +738,69 @@ function telemetrySink(ctx: TransportContext) {
 
 // ---- L3: transport engine ---------------------------------------------
 
-/**
- * Whether this is the fetch that Node itself has. One that the program put in its
- * place, or wrapped around it, may choose its own dispatcher and is left alone.
- */
-export function isNodesFetch(fetchImpl: unknown): boolean {
-  return typeof fetchImpl === "function"
-    && Function.prototype.toString.call(fetchImpl).includes("internal/deps/undici/undici");
-}
-
-/** The dispatcher that the undici of this program keeps in one of its two places. */
-function globalDispatcher(place: 1 | 2): Record<PropertyKey, unknown> | undefined {
-  const kept: unknown = Reflect.get(globalThis, Symbol.for(`undici.globalDispatcher.${place}`));
-  return isRecord(kept) && typeof kept.dispatch === "function" ? kept : undefined;
-}
+/** The functions that call Node's own fetch, and nothing else. */
+const nodesFetches = new WeakSet<object>();
 
 /**
- * The options that an agent of undici was made with. It keeps them under a symbol,
- * and an agent for a proxy has them in the agents that it uses. Any other
- * dispatcher shows none.
+ * The fetch of a client. It is called as a plain function, never as a method of
+ * the client: a browser's native fetch throws "Illegal invocation" when its
+ * receiver is not the global object. Node's own is known by its source text; one
+ * that the program wrapped around it, or put in its place, may choose its own
+ * dispatcher and is left alone.
  */
-function optionsOf(dispatcher: Record<PropertyKey, unknown>): Record<string, unknown>[] {
-  return Object.getOwnPropertySymbols(dispatcher).flatMap((symbol) => {
-    const value = dispatcher[symbol];
-    if (!isRecord(value)) return [];
-    if (symbol.description === "options") return [value];
-    return symbol.description?.endsWith("proxy agent") ? optionsOf(value) : [];
-  });
+export function clientFetch(fetchImpl: typeof fetch): typeof fetch {
+  const call: typeof fetch = (input, init) => fetchImpl(input, init);
+  if (/internal\/deps\/undici\/undici|lazyUndici\(\)/.test(Function.prototype.toString.call(fetchImpl))) {
+    nodesFetches.add(call);
+  }
+  return call;
+}
+
+/** What undici keeps in an object of its own, under a symbol of this name. */
+function kept(owner: object, name: string): unknown {
+  const symbol = Object.getOwnPropertySymbols(owner).find((one) => one.description === name);
+  return symbol && Reflect.get(owner, symbol);
+}
+
+/** Whether undici made this dispatcher as it is made for Node: with no option, and with nothing around it. */
+function isPlain(dispatcher: unknown): boolean {
+  if (!isRecord(dispatcher)) return false;
+  const kind: unknown = Object.getPrototypeOf(dispatcher);
+  if (!isRecord(kind) || dispatcher.dispatch !== kind.dispatch) return false;
+  const name = (kind.constructor as { name?: unknown } | undefined)?.name;
+  // With NODE_USE_ENV_PROXY, Node uses this one. Its options are those of its agents.
+  if (name === "EnvHttpProxyAgent") return isPlain(kept(dispatcher, "no proxy agent"));
+  const options = kept(dispatcher, "options");
+  const factory = kept(dispatcher, "factory");
+  return name === "Agent" && typeof factory === "function" && factory.name === "defaultFactory"
+    && isRecord(options) && Object.values(options).every((value) => value === undefined || value === Infinity);
 }
 
 /**
  * Node's own fetch gives up after five minutes without a word of the response,
  * and takes no option against it but a dispatcher. This one sends with the
- * dispatcher that fetch would have used, a proxy that the program set included,
- * and changes only how long it waits (0 is without limit). That needs an agent
- * that shows its options: a limit that the program gave it stays, and so does
- * every limit of a dispatcher that shows none. Without a dispatcher where it is
- * expected, fetch gets no option.
+ * dispatcher that fetch would have used, and changes only how long it waits
+ * (0 is without limit). A dispatcher that the program chose, or that is not as
+ * expected here, is left alone, with the limits that it has: then there is no
+ * option for fetch.
  */
-function patientDispatcher(waitMs: number): object | null {
+function patience(waitMs: number): { dispatcher: object } | null {
+  const place = (number: 1 | 2): unknown => Reflect.get(globalThis, Symbol.for(`undici.globalDispatcher.${number}`));
   const version = Number.parseInt(process.versions.undici ?? "", 10);
   if (version > 8) return null; // Not known yet.
-  const place = version === 8 ? 2 : 1;
-  if (!globalDispatcher(place)) return null;
+  const own = place(version === 8 ? 2 : 1);
+  if (!isRecord(own) || typeof own.dispatch !== "function") return null;
+  // An undici 8 that the program imports puts its agent in the second place, and in
+  // the first, for the fetch of an older Node, a wrapper of it.
+  const kind: unknown = Object.getPrototypeOf(own);
+  const wraps = isRecord(kind) && (kind.constructor as { name?: unknown } | undefined)?.name === "Dispatcher1Wrapper";
+  if (!isPlain(wraps ? place(2) : own)) return null;
+  const { dispatch } = own;
   return {
     dispatcher: {
-      // An undici MockAgent gets the body as it was given, so fetch asks this.
-      get isMockActive(): boolean {
-        return Boolean(globalDispatcher(place)?.isMockActive);
-      },
-      dispatch(options: object, handler: object): unknown {
-        const own = globalDispatcher(place);
-        if (!own) throw new Error("fetch has no dispatcher");
-        // An undici 8 that the program brought sets both places at once: its agent
-        // is in the second, and the first has a wrapper of it that shows nothing.
-        const wrapped = own.constructor.name === "Dispatcher1Wrapper" ? globalDispatcher(2) : undefined;
-        const given = optionsOf(wrapped ?? own);
-        const patient: Record<string, unknown> = { ...options };
-        for (const name of ["headersTimeout", "bodyTimeout"]) {
-          if (given.length > 0 && given.every((one) => one[name] == null)) patient[name] = waitMs;
-        }
-        return Reflect.apply(own.dispatch as () => unknown, own, [patient, handler]);
-      },
+      dispatch: (options: object, handler: object): unknown => Reflect.apply(
+        dispatch as () => unknown, own, [{ ...options, headersTimeout: waitMs, bodyTimeout: waitMs }, handler],
+      ),
     },
   };
 }
@@ -1018,10 +1018,12 @@ export async function performRequest(ctx: TransportContext, method: string, path
       };
       if (operation.signal) fetchInit.signal = operation.signal;
       if (_credentialFree) fetchInit.credentials = "omit";
-      if (_wholeAnswer && ctx.usesNodesFetch) {
+      if (_wholeAnswer && !ctx.gatewayPolicy && nodesFetches.has(ctx.fetch)) {
         // With a `timeout` of the caller, the operation's own timer is the limit; 0 is none.
-        const given = timeout !== null && !Number.isNaN(timeout);
-        Object.assign(fetchInit, patientDispatcher(given ? 0 : DEFAULT_ANSWER_TIMEOUT_MS));
+        const waitMs = timeout === null || Number.isNaN(timeout) ? DEFAULT_ANSWER_TIMEOUT_MS : 0;
+        const patient = patience(waitMs);
+        Object.assign(fetchInit, patient);
+        recorder?.onSilenceLimit(patient === null ? 0 : waitMs);
       }
       response = isInferenceRequest && ctx.gatewayPolicy
         ? await (await import("./verified-inference.js")).verifiedInference(url, fetchInit, ctx.gatewayPolicy)
