@@ -579,7 +579,8 @@ export class TrustedRouter {
       idempotencyKey = null,
       ...others
     } = request;
-    const { timeout = null, signal = null, ...params } = { ...leftBehind(request, others, "timeout", "signal"), ...others };
+    const given = { ...leftBehind(request, others, "timeout", "signal"), ...others };
+    const { timeout, signal = null, ...params } = given;
     return responseTokens(await this.request("POST", "/responses/input_tokens", {
       body: responsesBody({
         model,
@@ -590,8 +591,8 @@ export class TrustedRouter {
       }),
       workspaceId,
       idempotencyKey: idempotencyKey ?? newIdempotencyKey(),
-      timeout,
       signal,
+      ...(timeout === undefined ? {} : { timeout }),
     }));
   }
 
@@ -666,16 +667,15 @@ export class TrustedRouter {
   // ---- billing + auth -------------------------------------------------
 
   billingCheckout(options: BillingCheckoutRequest): Promise<Record<string, unknown>>;
-  billingCheckout({
-    amount,
-    paymentMethod = null,
-    workspaceId = null,
-    successUrl = null,
-    cancelUrl = null,
-    idempotencyKey = null,
-    timeout = null,
-    signal = null,
-  }: BillingCheckoutRequest = EMPTY_BILLINGCHECKOUTREQUEST): Promise<Record<string, unknown>> {
+  billingCheckout(request: BillingCheckoutRequest = EMPTY_BILLINGCHECKOUTREQUEST): Promise<Record<string, unknown>> {
+    const {
+      amount,
+      paymentMethod = null,
+      workspaceId = null,
+      successUrl = null,
+      cancelUrl = null,
+      idempotencyKey = null,
+    } = request;
     const body: Record<string, unknown> = { amount };
     if (paymentMethod !== null) body.payment_method = paymentMethod;
     if (workspaceId !== null) body.workspace_id = workspaceId;
@@ -685,8 +685,7 @@ export class TrustedRouter {
       body,
       idempotencyKey,
       workspaceId,
-      timeout,
-      signal,
+      ...leftBehind(request, {}, "timeout", "signal"),
     });
   }
 

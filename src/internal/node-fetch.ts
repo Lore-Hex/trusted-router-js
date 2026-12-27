@@ -134,8 +134,8 @@ function nodesDispatcher(): Dispatcher | undefined {
 }
 
 /**
- * Lets this fetch of a client wait so many milliseconds (0 is without limit) for a
- * response, and for each part of it, and calls `done` when it does. The request goes
+ * Lets this fetch of a client hear nothing for so many milliseconds (0 is without limit),
+ * before the response and between its parts, and calls `done` when it does. The request goes
  * to the dispatcher that fetch would have used, and nothing else changes.
  *
  * A fetch that is not Node's own, but one that the program wrapped around it or put

@@ -29,7 +29,9 @@ const OTHERS = {
   embeddings: (client, options) => client.embeddings({ model: "m", input: "hi", ...options }),
   responsesInputTokens: (client, options) => client.responsesInputTokens({ model: "m", input: "hi", ...options }),
   request: (client, options) => client.request("POST", "/messages", { body: {}, ...options }),
-  models: (client) => client.models(),
+  rawRequest: (client, options) => client.rawRequest("POST", "/messages", { body: {}, ...options }),
+  billingCheckout: (client, options) => client.billingCheckout({ amount: 25, ...options }),
+  stablecoinCheckout: (client, options) => client.stablecoinCheckout({ amount: 25, ...options }),
 };
 
 new Headers(); // Node makes its dispatcher when the first part of fetch is used.
@@ -551,30 +553,46 @@ for (const [name, call] of Object.entries(ANSWERS)) {
   });
 }
 
-for (const [name, call] of Object.entries({
-  responsesInputTokens: OTHERS.responsesInputTokens,
-  billingCheckout: (sdk, options) => sdk.billingCheckout({ amount: 25, ...options }),
-  stablecoinCheckout: (sdk, options) => sdk.stablecoinCheckout({ amount: 25, ...options }),
-})) {
+for (const [name, call] of Object.entries({ ...ANSWERS, ...OTHERS })) {
   test(`${name} ends when its timeout does`, async (t) => {
     const pass = clock(t);
-    let ended = false;
-    let before;
+    const ended = [];
     await asked(async (seen) => {
-      const answer = call(client(), { timeout: 10 }).finally(() => { ended = true; });
-      answer.catch(() => {});
+      call(client(), { timeout: 10 }).catch((error) => { ended.push(error); });
       while (seen.length === 0) await turn();
-      pass(9);
-      await turn();
-      before = ended;
-      pass(1);
-      return answer;
+      for (const wait of [9, 1]) {
+        pass(wait);
+        await turn();
+        ended.push(`${wait} ms more`);
+      }
+      throw new Error("nothing is sent");
     }, {}, () => true);
-    assert.equal(before, false);
+    assert.equal(ended.length, 3);
+    assert.equal(ended[0], "9 ms more");
+    assert.ok(ended[1] instanceof Error);
+  });
+
+  test(`${name} ends when its signal says so`, async () => {
+    const reason = new Error("aborted: the program is done");
+    const ended = [];
+    await asked(async (seen) => {
+      // Before the request, or while it waits.
+      call(client(), { signal: AbortSignal.abort(reason) }).catch((error) => { ended.push(error); });
+      await turn();
+      assert.deepEqual(seen, []);
+      const stop = new AbortController();
+      call(client(), { signal: stop.signal }).catch((error) => { ended.push(error); });
+      while (seen.length === 0) await turn();
+      stop.abort(reason);
+      await turn();
+      throw new Error("nothing is sent");
+    }, {}, () => true);
+    assert.deepEqual(ended, [reason, reason]);
+    assert.ok(ended.every((error) => error === reason));
   });
 }
 
-for (const [name, call] of Object.entries(OTHERS)) {
+for (const [name, call] of Object.entries({ ...OTHERS, models: (client) => client.models() })) {
   test(`${name} keeps the runtime's own limits, and has no other`, async (t) => {
     for (const options of [{}, { timeout: 0 }, { timeout: 5_400_000 }]) {
       assert.deepEqual(waits(await asked(() => call(client(), options))), [NONE]);
@@ -680,19 +698,22 @@ for (const [name, call] of Object.entries({ ...ANSWERS, responsesInputTokens: OT
   });
 }
 
-for (const checkout of ["billingCheckout", "stablecoinCheckout"]) {
-  test(`${checkout} ends when its signal says so`, async () => {
-    const reason = new Error("aborted: the program is done");
-    const stop = new AbortController();
-    let ended;
-    await asked(async (seen) => {
-      const answer = client()[checkout]({ amount: 25, signal: stop.signal });
-      answer.catch((error) => { ended = error; });
-      while (seen.length === 0) await turn();
-      stop.abort(reason);
-      return answer;
-    }, {}, () => true);
-    assert.equal(ended, reason);
+for (const name of ["billingCheckout", "stablecoinCheckout", "responsesInputTokens"]) {
+  test(`${name} leaves limits to a class of the program's that has its own`, async () => {
+    const seen = [];
+    class Limited extends TrustedRouter {
+      async request(method, path, init) {
+        const { timeout, signal } = { timeout: 15_000, signal: "their own", ...init };
+        seen.push([timeout, signal]);
+        return { object: "response.input_tokens", input_tokens: 1 };
+      }
+    }
+    const sdk = new Limited({ apiKey: "k" });
+    const { signal } = new AbortController();
+    for (const options of [{}, { timeout: undefined }, { timeout: 0, signal }]) await OTHERS[name](sdk, options);
+    // responsesInputTokens has always said that there is no signal.
+    const none = name === "responsesInputTokens" ? null : "their own";
+    assert.deepEqual(seen, [[15_000, none], [15_000, none], [0, signal]]);
   });
 }
 
@@ -725,7 +746,7 @@ for (const [name, call] of [
 
 test("rawRequest needs no options", async () => {
   const sdk = client({ fetchImpl: async () => new Response("{}") });
-  for (const options of [undefined, null, {}]) assert.equal((await sdk.rawRequest("GET", "/models", options)).status, 200);
+  for (const options of [undefined, null, false, {}]) assert.equal((await sdk.rawRequest("GET", "/models", options)).status, 200);
 });
 
 test("what it takes to look at fetch is loaded once", async (t) => {
@@ -755,6 +776,8 @@ for (const [name, call] of [
   ["fusion", (sdk, options) => sdk.fusion(options)],
   ["request", (sdk, options) => sdk.request("GET", "/models", options)],
   ["rawRequest", (sdk, options) => sdk.rawRequest("GET", "/models", options)],
+  ["billingCheckout", (sdk, options) => sdk.billingCheckout(options)],
+  ["responsesInputTokens", (sdk, options) => sdk.responsesInputTokens(options)],
 ]) {
   test(`${name} takes a request whose timeout and signal are not its own properties`, async (t) => {
     const stop = new AbortController();
@@ -765,6 +788,10 @@ for (const [name, call] of [
       get signal() { return stop.signal; }
     }
     await assert.rejects(call(client(), new Request()), (error) => error === stop.signal.reason);
+    // One that names its options only when it is asked for them.
+    const shared = { amount: 25, messages: [], input: "hi", signal: stop.signal };
+    const asked = new Proxy({}, { get: (own, key) => own[key] ?? shared[key] });
+    await assert.rejects(call(client(), asked), (error) => error === stop.signal.reason);
     class Timed {
       amount = 25;
       messages = [];

@@ -2,7 +2,7 @@
 
 ## 0.14.4
 
-- On Node, `messages()` and `responses()` wait up to an hour for their answer, in each attempt. They gave up after
+- On Node, `messages()` and `responses()` give up after an hour of silence, in each attempt. They gave up after
   five minutes, the limit of Node's own `fetch`, though the gateway allows an answer an hour, and nothing of it
   arrives before it is complete. A longer `timeout` that you give these two now counts too, and `timeout: 0` is no
   limit; Node's five minutes ended the call before. This holds for Node's own `fetch` over an ordinary `Agent` or
