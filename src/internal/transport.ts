@@ -698,7 +698,7 @@ function operationSignal(callerSignal: AbortSignal | null, timeoutMs: number | n
   const timer = setTimeout(() => {
     operation.timedOut = true;
     controller.abort();
-  }, timeoutMs);
+  }, Math.min(timeoutMs, 2 ** 31 - 1)); // A longer timer (24 days) would end at once.
   return operation;
 }
 
@@ -781,10 +781,12 @@ function kept(owner: object, name: string): unknown {
  */
 function isPlain(dispatcher: object): boolean {
   const kind: unknown = Object.getPrototypeOf(dispatcher);
-  const { constructor: Kind, dispatch } = kind as Dispatcher & { constructor: new () => object };
+  const { constructor: Kind } = kind as { constructor: new () => object };
   const parent: unknown = Object.getPrototypeOf(Kind);
   if ((parent as { name?: unknown }).name !== "DispatcherBase") return false;
-  if ((dispatcher as Dispatcher).dispatch !== dispatch) return false;
+  // Words of undici's own `dispatch`. One that a program put around it, for this
+  // agent or for all of them, does not have them.
+  if (!String((dispatcher as Dispatcher).dispatch).includes("handler must be an object")) return false;
   // Node's own with NODE_USE_ENV_PROXY. It gives its options to each of its agents.
   if (Kind.name === "EnvHttpProxyAgent") {
     return !(dispatcher as Dispatcher).interceptors && isPlain(kept(dispatcher, "no proxy agent") as object);

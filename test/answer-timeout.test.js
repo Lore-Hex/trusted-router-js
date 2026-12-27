@@ -35,9 +35,18 @@ const own = globalThis[placeOf(PLACE)];
 // With NODE_USE_ENV_PROXY, the agent is one of several in an EnvHttpProxyAgent.
 const inner = Object.getOwnPropertySymbols(own).find((one) => one.description === "no proxy agent");
 const { constructor: Agent } = inner ? own[inner] : own;
-/** What both inherit their `dispatch` from. */
 const DispatcherBase = Object.getPrototypeOf(Agent);
-const base = DispatcherBase.prototype;
+/** What an agent does when undici's `dispatch` and all that is around it are done. */
+const DISPATCH = Object.getOwnPropertySymbols(Agent.prototype).find((one) => one.description === "dispatch");
+/** The class of Node's own with NODE_USE_ENV_PROXY, as far as it matters here. */
+class EnvHttpProxyAgent extends DispatcherBase {
+  constructor(options) {
+    super();
+    this[Symbol("no proxy agent")] = new Agent(options);
+  }
+
+  [DISPATCH](...given) { return Agent.prototype[DISPATCH].apply(this, given); }
+}
 
 /** Runs the body with these dispatchers in the two places. */
 async function withDispatchers(dispatchers, body) {
@@ -55,19 +64,22 @@ async function withDispatchers(dispatchers, body) {
 
 /**
  * Makes the call, and gives what each dispatcher was asked. Every agent of Node's undici
- * notes that and ends as `end` says.
+ * notes that, with the limits that hold in the end, and ends as `end` says.
  */
 async function asked(call, dispatchers = {}, end = () => { throw new Error("nothing is sent"); }) {
   const seen = [];
-  const { dispatch } = base;
-  base.dispatch = function note(options) {
-    seen.push({ by: this, ...options });
-    return end(seen);
-  };
+  const kinds = new Set([Agent.prototype, Object.getPrototypeOf(own)]);
+  const before = [...kinds].map((kind) => [kind, kind[DISPATCH]]);
+  for (const kind of kinds) {
+    kind[DISPATCH] = function note(options) {
+      seen.push({ by: this, ...options });
+      return end(seen);
+    };
+  }
   try {
     await withDispatchers(dispatchers, () => assert.rejects(call(seen), /nothing is sent|fetch failed|aborted/i));
   } finally {
-    base.dispatch = dispatch;
+    for (const [kind, dispatch] of before) kind[DISPATCH] = dispatch;
   }
   return seen;
 }
@@ -80,7 +92,8 @@ function clock(t) {
   let last = 0;
   globalThis.setTimeout = (done, wait = 0, ...args) => {
     last += 1;
-    timers.set(last, { at: now + wait, done: () => done(...args) });
+    // Node makes 1 ms of a wait that is too long for it.
+    timers.set(last, { at: now + (wait < 2 ** 31 ? wait : 1), done: () => done(...args) });
     return last;
   };
   globalThis.clearTimeout = (id) => { timers.delete(id); };
@@ -182,36 +195,59 @@ for (const [name, call] of Object.entries(ANSWERS)) {
       get: (target, key) => (key === "dispatch" ? dispatch : target[key]),
     });
     function defaultFactory(origin, options) { return new Agent({ ...options, headersTimeout: 100 }); }
-    for (const [dispatcher, expected] of [
-      [new Agent(), [HOUR, HOUR]],
-      [new Agent({ headersTimeout: 100 }), NONE],
-      [new Agent({ bodyTimeout: 0 }), NONE],
-      [new Agent({ connections: 1 }), NONE],
-      [new Agent({ factory: (origin, options) => new Agent(origin, options) }), NONE],
-      [new Agent({ factory: defaultFactory }), NONE],
-      [new Slow(), NONE],
-      [new Named(), NONE],
+    for (const [dispatcher, chosen] of [
+      [new Agent(), false],
+      [new Agent({ headersTimeout: 100 }), true],
+      [new Agent({ bodyTimeout: 0 }), true],
+      [new Agent({ connections: 1 }), true],
+      [new Agent({ factory: (origin, options) => new Agent(origin, options) }), true],
+      [new Agent({ factory: defaultFactory }), true],
+      [new Slow(), true],
+      [new Named(), true],
       // Something that the program put around an agent, or a dispatcher of its own.
-      [Object.assign(new Agent(), { dispatch }), NONE],
-      [around(new Agent()), NONE], // As undici's own `compose` does it.
-      [new Routed(), NONE],
-      [Object.assign(Object.create(null), { dispatch }), NONE],
-      [{ dispatch, isMockActive: true }, NONE],
+      [Object.assign(new Agent(), { dispatch }), true],
+      [around(new Agent()), true], // As undici's own `compose` does it.
+      [new Routed(), true],
+      [Object.assign(Object.create(null), { dispatch }), true],
+      [{ dispatch, isMockActive: true }, true],
     ]) {
-      const seen = await asked(() => call(client()), { [PLACE]: dispatcher });
-      assert.deepEqual(waits([...seen, ...theirs.splice(0)]), [expected]);
-      if (seen.length > 0) assert.equal(seen[0].by, dispatcher);
+      for (const [options, wait] of [[{}, HOUR], [{ timeout: 0 }, 0], [{ timeout: 60_000 }, 0]]) {
+        const seen = await asked(() => call(client(), options), { [PLACE]: dispatcher });
+        assert.deepEqual(waits([...seen, ...theirs.splice(0)]), [chosen ? NONE : [wait, wait]]);
+        if (seen.length > 0) assert.equal(seen[0].by, dispatcher);
+      }
+    }
+  });
+
+  test(`${name} leaves agents alone whose class the program changed`, async () => {
+    for (const kind of [Agent.prototype, DispatcherBase.prototype]) {
+      const before = Object.getOwnPropertyDescriptor(kind, "dispatch");
+      const { dispatch } = kind;
+      kind.dispatch = function limited(options, handler) {
+        return dispatch.call(this, { headersTimeout: 100, bodyTimeout: 200, ...options }, handler);
+      };
+      try {
+        for (const options of [{}, { timeout: 0 }, { timeout: 60_000 }]) {
+          for (const agent of [new Agent(), new EnvHttpProxyAgent()]) {
+            if (kind === Agent.prototype && !(agent instanceof Agent)) continue;
+            const seen = await asked(() => call(client(), options), { [PLACE]: agent });
+            assert.deepEqual(waits(seen), [[100, 200]]);
+          }
+        }
+      } finally {
+        if (before) Object.defineProperty(kind, "dispatch", before);
+        else delete kind.dispatch;
+      }
     }
   });
 
   test(`${name} leaves an agent alone that something was put around later`, async () => {
-    class EnvHttpProxyAgent extends DispatcherBase {}
-    const forProxies = Object.assign(new EnvHttpProxyAgent(), { [Symbol("no proxy agent")]: new Agent() });
-    for (const agent of [new Agent(), forProxies]) {
-      // Up to undici 6, a list that the program may change.
+    // Up to undici 6, a list that the program may change. Later, it does nothing.
+    const limit = "interceptors" in DispatcherBase.prototype ? 20 : undefined;
+    for (const agent of [new Agent(), new EnvHttpProxyAgent()]) {
       if (!Array.isArray(agent.interceptors)) agent.interceptors = [];
       agent.interceptors.push((dispatch) => (options, handler) => dispatch({ headersTimeout: 20, ...options }, handler));
-      assert.deepEqual(waits(await asked(() => call(client()), { [PLACE]: agent })), [NONE]);
+      assert.deepEqual(waits(await asked(() => call(client()), { [PLACE]: agent })), [[limit, undefined]]);
     }
   });
 
@@ -276,9 +312,8 @@ for (const [name, call] of Object.entries(ANSWERS)) {
   });
 
   test(`${name} waits for a proxy that the environment names`, async () => {
-    class EnvHttpProxyAgent extends DispatcherBase {}
     for (const [options, expected] of [[undefined, [HOUR, HOUR]], [{ headersTimeout: 100 }, NONE]]) {
-      const dispatcher = Object.assign(new EnvHttpProxyAgent(), { [Symbol("no proxy agent")]: new Agent(options) });
+      const dispatcher = new EnvHttpProxyAgent(options);
       const seen = await asked(() => call(client()), { [PLACE]: dispatcher });
       assert.deepEqual(waits(seen), [expected]);
       assert.equal(seen[0].by, dispatcher);
@@ -379,6 +414,27 @@ for (const [name, call] of Object.entries({
 for (const [name, call] of Object.entries(OTHERS)) {
   test(`${name} keeps the runtime's own limits`, async () => {
     assert.deepEqual(waits(await asked(() => call(client()))), [NONE]);
+  });
+}
+
+for (const [name, call] of Object.entries({ ...ANSWERS, responsesInputTokens: OTHERS.responsesInputTokens })) {
+  test(`${name} does not end at once with a timeout that is too long for a timer`, async (t) => {
+    const pass = clock(t);
+    for (const timeout of [30 * 24 * HOUR, Number.POSITIVE_INFINITY]) {
+      let ended = false;
+      let before;
+      await asked(async (sent) => {
+        const answer = call(client(), { timeout }).finally(() => { ended = true; });
+        answer.catch(() => {});
+        while (sent.length === 0) await turn();
+        pass(24 * 24 * HOUR);
+        await turn();
+        before = ended;
+        pass(24 * HOUR);
+        return answer;
+      }, {}, () => true);
+      assert.equal(before, false);
+    }
   });
 }
 

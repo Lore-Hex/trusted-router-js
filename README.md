@@ -439,7 +439,8 @@ That holds for Node's own `fetch` over an ordinary `Agent` of undici, as Node ha
 with `NODE_USE_ENV_PROXY`, whichever proxies it names. Whatever else your program puts in their place keeps its
 limits: a `fetchImpl`, another global `fetch`, or a global dispatcher of another kind or with options for its
 connections. (On Node before 26, importing undici 8 can put one there.) Such a dispatcher too gives up after five
-minutes, unless you set its limits: `new ProxyAgent({ uri, headersTimeout: 3_600_000, bodyTimeout: 3_600_000 })`.
+minutes, unless you set its limits, for an HTTP proxy with
+`new ProxyAgent({ uri, headersTimeout: 3_600_000, bodyTimeout: 3_600_000 })`.
 Other runtimes keep their limits as well. With a `gatewayPolicy`, inference goes over a connection of the SDK's
 own, and your `timeout` is its only limit.
 
