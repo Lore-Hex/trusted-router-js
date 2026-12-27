@@ -663,35 +663,41 @@ const again = await client.batches.open("orders-2026-12.sealed.json");
 (`orders-2026-12.sealed.body`), before it sends the batch. For a result key that the
 library made, it holds the key's private seed in the clear: whoever has the file can
 read the answers, and without it nobody can. Keep it where your secrets live; the
-library never prints the seed and never puts it in an error. For a key that you pass
-in as `resultKey`, the job file keeps only its name and public half. The job file also
+library never prints the seed and never puts it in an error. For a key that you pass in
+as `resultKey`, the job file keeps only its name and public half. The job file also
 lists your custom ids in plain text, unless you pass `keepCustomIds: false`. On Linux
 and macOS both files are readable by you only (mode 0600). Windows does not keep that
 mode: there they take the access rules of their folder, so keep them in a folder only
-you can read. The Python and Go clients use the same file, so a job with an X25519
-result key, as every job made here has, can be handed from one client to another.
+you can read. If a process ends while it writes or changes them, or a temporary file
+cannot be removed, one can stay beside the two. `.orders-2026-12.sealed.json.<hex>.tmp`
+can hold all that the job file holds, the seed too: when you remove a job file to be rid
+of its seed, look for such a file as well. The Python and Go clients use the same file,
+so a job with an X25519 result key, as every job made here has, can be handed from one
+client to another.
 
-Let one program at a time work on a job file. Each change is made to what the file
-says at that moment, so an acceptance or a receipt that another program saved is
-kept, but nothing locks the file.
+Let one program at a time work on a job file. Nothing locks it, so of two programs
+that change it at the same moment one can undo what the other saved.
 
 Before it sends the batch, `create` syncs the folder of the files to its disk. If
 that fails, the call does not send the batch (`folder_not_synced`). The anonymous
 requests for the sealing key and its evidence can have gone out by then. Once the
-batch has been sent, a failed sync ends nothing: the answer is written to the job
-file as always, and a crash could at most bring back the earlier file, which says
-less and nothing that is wrong. Where the system has no such sync, as on Windows,
-`create` goes on.
+batch has been sent, a failed sync of the folder ends nothing: a crash could then
+bring back the earlier file, which says less and nothing that is wrong. Where the
+system has no such sync, as on Windows, `create` goes on. When the job file itself
+cannot be written after the batch was sent, the call ends with the file system's
+error, and the file says what it said before: the batch may exist, so keep both
+files and `refresh()` the job once the disk takes writes again.
 
 A file system without hard links can be left with an empty file at one of the two
-names, when a process ends while its `create` puts the files in place. Every call
-that is given an empty job file says so (`job_file_empty`), whether or not there is
-a body beside it. An empty body alone is noticed by a new `create` only: to every
-other call there is no job file (`job_file_missing`). What an empty file means only
-you can know. If a new batch was being made at that name when its process ended, and
-nothing else has touched the file, nothing of that batch was sent, and both names can
-go. If the file may ever have held a job (a copy that broke off, a disk that was
-full, a name used before), keep both files and look for a copy first.
+names, when a process ends while its `create` puts the files in place. A call that
+is given the name of an empty job file says so (`job_file_empty`), whether or not
+there is a body beside it. A job that was open before says `job_file_invalid`. An
+empty body alone is noticed by a new `create`: to the other calls there is no job
+file (`job_file_missing`). What an empty file means only you can know. If a new
+batch was being made at that name when its process ended, and nothing else has
+touched the file, nothing of that batch was sent, and both names can go. If the file
+may ever have held a job (a copy that broke off, a disk that was full, a name used
+before), keep both files and look for a copy first.
 
 What each call checks before it returns anything:
 
@@ -716,14 +722,14 @@ without a receipt that verifies, and some `409` answers: one with a body over 4,
 bytes, one without an error code that the library can read, one with the code
 `sealing_key_unknown`, and one with the code `sealing_key_expired` in which no refusal
 verifies. Any other `409` ends the create. After a refusal that verifies, the library
-first looks for the batch by its ID, since an earlier attempt may have got through. The
-first attempt is always made, and one under way is not cut short. The library never
-seals the same requests a second time by itself. If the outcome stays unknown,
-`SealedCreateUncertainError` says that **the batch may exist**, and both files stay.
-`signal` ends a call at once, whatever it waits for, with its own reason, and the
-library sends nothing more for it. (An update of the Sigstore root that is under way
-goes on, since all calls share it.) A create that had gone out by then may exist too,
-and its files stay. Then
+first looks for the batch by its ID, since an earlier attempt may have got through.
+`timeout` neither stops the first attempt nor cuts short one under way. The library
+never seals the same requests a second time by itself. If the outcome stays unknown,
+`SealedCreateUncertainError` says that **the batch may exist**, and the library removes
+neither file. `signal` ends a call at once, whatever it waits for, with its own reason,
+and the library sends nothing more for it. (An update of the Sigstore root that is under
+way goes on, since all calls share it.) If a create had gone out by then, its batch may
+exist too, and the library leaves its job file. When a batch may exist,
 
 - `create({ jobFile })` alone sends the stored body again,
 - `refresh()` of the opened job looks for the batch, or
@@ -771,15 +777,16 @@ Right before the encapsulation the clock is read again and every rule that time 
 change is applied once more, and again right after it. If that decision fails, the
 key is fetched and checked once more, except when two lists of one time differ:
 another look may show only one of them. Unless every check passes, `create` throws
-`SealingKeyError` with its `step` and `reason`: it seals nothing, leaves no file
-behind and sends no batch. Without the three packages it refuses at step 4
-(`sigstore_missing`), before anything is fetched. At step 6 `no_preferred_epoch`
-means that the gateway offers no key to seal to just now, so try again later.
-Google's key set and the lists are fetched on connections of their own, which take
-no proxy and no certificate authority from the environment. `@sigstore/tuf` updates
-the Sigstore root from `tuf-repo-cdn.sigstore.dev`, at the first check and then at the
-first one after 12 hours, or after 10 minutes when an update failed. Until one
-succeeds, the root that ships with that package is used.
+`SealingKeyError` with its `step` and `reason`: no request is sealed, neither file
+gets its name, and no batch is sent. An empty temporary file can stay when it cannot
+be removed. Without the three packages it refuses at step 4 (`sigstore_missing`),
+before anything is fetched. At step 6 `no_preferred_epoch` means that the gateway
+offers no key to seal to just now, so try again later. Google's key set and the lists
+are fetched on connections of their own, which take no proxy and no certificate
+authority from the environment. `@sigstore/tuf` updates the Sigstore root from
+`tuf-repo-cdn.sigstore.dev`, at the first check and then at the first one after 12
+hours, or after 10 minutes when an update failed. Until one succeeds, the root that
+ships with that package is used.
 
 Encrypted batches have these limits in this client:
 
