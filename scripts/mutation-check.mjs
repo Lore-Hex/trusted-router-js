@@ -81,8 +81,8 @@ mutation("metadata GETs stay CORS-simple outside Node", "internal/transport.ts",
   '  return nodeVersion() === null ? {} : { "user-agent": DEFAULT_USER_AGENT };',
   '  return { "user-agent": DEFAULT_USER_AGENT };',
   "metadata-cors", "browser: trust release");
-mutation("client fetch has no receiver", "internal/transport.ts",
-  "  const call: typeof fetch = (input, init) => fetchImpl(input, init);", "  const call = fetchImpl;",
+mutation("client fetch has no receiver", "internal/node-fetch.ts",
+  "  const call: Fetch = (input, init) => fetchImpl(input, init);", "  const call = fetchImpl;",
   "metadata-cors", "browser: the client calls fetchImpl");
 for (const [name, before, after] of [
   ["identity", "isRecord(identity) ? identity : {}", 'identity && typeof identity === "object" ? identity : {}'],

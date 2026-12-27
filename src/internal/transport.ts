@@ -85,6 +85,7 @@ import {
 // The context is the facade's live state; narrower helpers require only the
 // fields they read. Keep the runtime dependency cycle with errors unchanged.
 import type { BodySettlement, StreamLifecycle, TelemetrySink } from "./telemetry.js";
+import { patience } from "./node-fetch.js";
 import { needsVerifiedInference } from "./verified-inference.js";
 
 export type HeaderSource = HeadersInit | Record<string, unknown> | null | undefined;
@@ -738,114 +739,6 @@ function telemetrySink(ctx: TransportContext) {
 
 // ---- L3: transport engine ---------------------------------------------
 
-/** The functions that call Node's own fetch, and nothing else. */
-const nodesFetches = new WeakSet<object>();
-
-/** The source text of a function, whatever its own `toString` says. */
-function textOf(value: unknown): string {
-  return Function.prototype.toString.call(value);
-}
-
-/** How Node's own fetch begins, and how it reaches undici: up to Node 20.11, and later. */
-const NODES_FETCH = new RegExp(
-  String.raw`^(async )?function fetch\(input, init = undefined\) \{` +
-  String.raw`(\s*return lazyUndici\(\)\.fetch\(input, init\);\s*\}$|[^]*require\('internal/deps/undici/undici'\))`,
-);
-
-/**
- * The fetch of a client. It is called as a plain function, never as a method of
- * the client: a browser's native fetch throws "Illegal invocation" when its
- * receiver is not the global object. Node's own is known by its source text; one
- * that the program wrapped around it, or put in its place, may choose its own
- * dispatcher and is left alone. So is the one of another realm (of the program
- * around a `vm` context, say), whose dispatcher cannot be seen from here.
- */
-export function clientFetch(fetchImpl: typeof fetch): typeof fetch {
-  const call: typeof fetch = (input, init) => fetchImpl(input, init);
-  try {
-    if (fetchImpl instanceof Function && NODES_FETCH.test(textOf(fetchImpl))) nodesFetches.add(call);
-  } catch {
-    // It does not let itself be looked at, so it is not Node's.
-  }
-  return call;
-}
-
-interface Dispatcher {
-  dispatch(options: object, handler: object): unknown;
-  /** Up to undici 6, what is around its `dispatch`. */
-  interceptors?: unknown[];
-}
-
-/** What undici keeps in an object of its own, under a symbol of this name. */
-function kept(owner: object, name: string): unknown {
-  const symbol = Object.getOwnPropertySymbols(owner).find((one) => one.description === name);
-  return symbol && Reflect.get(owner, symbol);
-}
-
-/**
- * Whether it sends by undici's own `dispatch`, known by words in its text (the second
- * ones are the `ProxyAgent`'s). One that a program put around that, for this agent or
- * for all of its class, does not have them.
- */
-function isBare(dispatcher: unknown): boolean {
-  return /handler must be an object|throwIfProxyAuthIsSent/.test(textOf((dispatcher as Dispatcher).dispatch));
-}
-
-/**
- * Whether undici made this dispatcher without an option for its connections, and
- * nothing is around it. Another agent, made now by the same class, is the measure.
- */
-function isPlain(dispatcher: object): boolean {
-  const kind: unknown = Object.getPrototypeOf(dispatcher);
-  const { constructor: Kind } = kind as { constructor: new () => object };
-  const parent: unknown = Object.getPrototypeOf(Kind);
-  if ((parent as { name?: unknown }).name !== "DispatcherBase" || !isBare(dispatcher)) return false;
-  if (Kind.name === "EnvHttpProxyAgent") {
-    // Node's own with NODE_USE_ENV_PROXY. It gives its options to each of its agents.
-    const [direct, ...proxies] = ["no proxy agent", "http proxy agent", "https proxy agent"]
-      .map((name) => kept(dispatcher, name));
-    return !(dispatcher as Dispatcher).interceptors && proxies.every(isBare) && isPlain(direct as object);
-  }
-  if (Kind.name !== "Agent") return false;
-  const measure = new Kind() as Dispatcher;
-  const options = Object.entries(kept(dispatcher, "options") as object);
-  const usual = new Map(Object.entries(kept(measure, "options") as object));
-  return kept(dispatcher, "factory") === kept(measure, "factory")
-    && String((dispatcher as Dispatcher).interceptors) === String(measure.interceptors)
-    && options.every(([name, value]) => value === usual.get(name));
-}
-
-/** The dispatcher that Node's own fetch uses. There is none before undici's first use. */
-function nodesDispatcher(): Dispatcher | undefined {
-  const undici = Number.parseInt(process.versions.undici!, 10);
-  if (undici > 8) throw new Error("Not known yet.");
-  const own: unknown = Reflect.get(globalThis, Symbol.for(`undici.globalDispatcher.${undici === 8 ? 2 : 1}`));
-  return own as Dispatcher | undefined;
-}
-
-/**
- * Node's own fetch gives up after five minutes without a word of the response,
- * and takes no option against it but a dispatcher. This one sends with the
- * dispatcher that fetch would have used, and changes only how long it waits
- * (0 is without limit). A dispatcher that is not as Node makes it is left alone,
- * with the limits that it has: then there is no option for fetch.
- */
-function patience(waitMs: number): { dispatcher: Dispatcher } | null {
-  try {
-    const own = nodesDispatcher();
-    if (own !== undefined && !isPlain(own)) return null;
-    return {
-      dispatcher: {
-        // Without one yet, fetch has made its own by now.
-        dispatch: (options, handler) => (own ?? nodesDispatcher()!)
-          .dispatch({ ...options, headersTimeout: waitMs, bodyTimeout: waitMs }, handler),
-      },
-    };
-  } catch {
-    return null; // Not made by undici at all, or nothing here tells of Node.
-  }
-}
-
 /**
  * THE single retry/failover loop for every request mode — buffered JSON and
  * streaming-open alike. Returns the terminal Response UNDRAINED so streaming
@@ -1049,6 +942,7 @@ export async function performRequest(ctx: TransportContext, method: string, path
     let decision!: { move: boolean; retryAfter: number | null };
     let response = null;
     try {
+      const { fetch } = ctx;
       const fetchInit: RequestInit = {
         ...rest,
         method,
@@ -1062,15 +956,14 @@ export async function performRequest(ctx: TransportContext, method: string, path
       if (_wholeAnswer) {
         // With a `timeout` of the caller, the operation's own timer is the limit; 0 is none.
         const waitMs = timeout === null || Number.isNaN(timeout) ? DEFAULT_ANSWER_TIMEOUT_MS : 0;
-        const ours = !ctx.gatewayPolicy && nodesFetches.has(ctx.fetch)
-          && (rest as { dispatcher?: unknown }).dispatcher == null;
-        const patient = ours ? patience(waitMs) : null;
+        const chosen = ctx.gatewayPolicy ?? (rest as { dispatcher?: unknown }).dispatcher;
+        const patient = chosen == null ? await patience(fetch, waitMs) : null;
         Object.assign(fetchInit, patient);
         recorder?.onSilenceLimit(patient === null ? 0 : waitMs);
       }
       response = isInferenceRequest && ctx.gatewayPolicy
         ? await (await import("./verified-inference.js")).verifiedInference(url, fetchInit, ctx.gatewayPolicy)
-        : await ctx.fetch(url, fetchInit);
+        : await fetch.call(ctx, url, fetchInit);
     } catch (error) {
       // A caller cancellation is terminal and is NOT a fact about the host:
       // recording one would put a false po=/pc=/ph= claim on the wire and burn

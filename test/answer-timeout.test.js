@@ -44,6 +44,8 @@ const DispatcherBase = Object.getPrototypeOf(Agent);
 /** What an agent does when undici's `dispatch` and all that is around it are done. */
 const DISPATCH = Object.getOwnPropertySymbols(Agent.prototype).find((one) => one.description === "dispatch");
 class ProxyAgent extends DispatcherBase {}
+/** Up to undici 6, a program can put functions around an agent's sending. */
+const OLD = "interceptors" in DispatcherBase.prototype;
 /** The class of Node's own with NODE_USE_ENV_PROXY, as far as it matters here. */
 class EnvHttpProxyAgent extends DispatcherBase {
   constructor(options) {
@@ -53,6 +55,16 @@ class EnvHttpProxyAgent extends DispatcherBase {
   }
 
   [DISPATCH](...given) { return Agent.prototype[DISPATCH].apply(this, given); }
+}
+
+/**
+ * What the agents of Node's undici do instead of sending, if anything. It is put into
+ * them once: up to undici 6, an agent keeps what it finds there at its first request.
+ */
+let note = null;
+for (const kind of new Set([Agent.prototype, Object.getPrototypeOf(own)])) {
+  const dispatch = kind[DISPATCH];
+  kind[DISPATCH] = function noteOrSend(...given) { return note ? note(this, ...given) : dispatch.apply(this, given); };
 }
 
 /** Runs the body with these dispatchers in the two places. */
@@ -75,18 +87,14 @@ async function withDispatchers(dispatchers, body) {
  */
 async function asked(call, dispatchers = {}, end = () => { throw new Error("nothing is sent"); }) {
   const seen = [];
-  const kinds = new Set([Agent.prototype, Object.getPrototypeOf(own)]);
-  const before = [...kinds].map((kind) => [kind, kind[DISPATCH]]);
-  for (const kind of kinds) {
-    kind[DISPATCH] = function note(options, handler) {
-      seen.push({ by: this, handler, ...options });
-      return end(seen);
-    };
-  }
+  note = (by, options, handler) => {
+    seen.push({ by, handler, ...options });
+    return end(seen);
+  };
   try {
     await withDispatchers(dispatchers, () => assert.rejects(call(seen), /nothing is sent|fetch failed|aborted/i));
   } finally {
-    for (const [kind, dispatch] of before) kind[DISPATCH] = dispatch;
+    note = null;
   }
   return seen;
 }
@@ -253,13 +261,64 @@ for (const [name, call] of Object.entries(ANSWERS)) {
   });
 
   test(`${name} leaves an agent alone that something was put around later`, async () => {
-    // Up to undici 6, a list that the program may change. Later, it does nothing.
-    const limit = "interceptors" in DispatcherBase.prototype ? 20 : undefined;
-    for (const agent of [new Agent(), new EnvHttpProxyAgent()]) {
-      if (!Array.isArray(agent.interceptors)) agent.interceptors = [];
-      agent.interceptors.push((dispatch) => (options, handler) => dispatch({ headersTimeout: 20, ...options }, handler));
-      assert.deepEqual(waits(await asked(() => call(client()), { [PLACE]: agent })), [[limit, undefined]]);
+    const limit = (send) => (options, handler) => send({ headersTimeout: 20, ...options }, handler);
+    const native = globalThis.fetch;
+    const changes = [
+      (agent) => { agent.interceptors.push(limit); },
+      // One that looks like the one it is put around.
+      (agent) => {
+        const [first] = agent.interceptors;
+        agent.interceptors[0] = Object.assign((send) => limit(first(send)), { toString: () => String(first) });
+      },
+    ];
+    for (const change of OLD ? changes : changes.slice(0, 1)) {
+      for (const agent of [new Agent(), new EnvHttpProxyAgent()]) {
+        if (!agent.interceptors?.length) (agent.interceptors = []).push((send) => send); // Later, it does nothing.
+        change(agent);
+        for (const options of [{}, { timeout: 0 }]) {
+          const seen = await asked(() => call(client(), options), { [PLACE]: agent });
+          assert.deepEqual(waits(seen), [[OLD ? 20 : undefined, undefined]]);
+        }
+      }
     }
+    // Requests before this one do not make an agent another.
+    const used = new Agent();
+    await asked(() => call(client({ fetchImpl: (url, init) => native(url, { ...init, dispatcher: used }) })));
+    assert.deepEqual(waits(await asked(() => call(client()), { [PLACE]: used })), [[HOUR, HOUR]]);
+  });
+
+  test(`${name} is not deceived by a program that changes how functions look`, async (t) => {
+    // Sentry does this, so that what it wrapped still looks as before.
+    const { toString } = Function.prototype;
+    const wrapped = new WeakMap();
+    t.after(() => { Function.prototype.toString = toString; });
+    Function.prototype.toString = function look() { return toString.call(wrapped.get(this) ?? this); };
+    const wrap = (original, wrapper) => { wrapped.set(wrapper, original); return wrapper; };
+    const native = globalThis.fetch;
+    const proxy = new Agent({ connections: 1 });
+    const fetchImpl = wrap(native, (url, init) => native(url, { dispatcher: proxy, ...init }));
+    assert.equal(String(fetchImpl), String(native));
+    const [one] = await asked(() => call(client({ fetchImpl })));
+    assert.equal(one.by, proxy);
+    assert.deepEqual(waits([one]), [NONE]);
+    const agent = new Agent();
+    const { dispatch } = agent;
+    agent.dispatch = wrap(dispatch, function limited(options, handler) {
+      return dispatch.call(this, { headersTimeout: 100, ...options }, handler);
+    });
+    assert.deepEqual(waits(await asked(() => call(client()), { [PLACE]: agent })), [[100, undefined]]);
+    assert.deepEqual(waits(await asked(() => call(client()))), [[HOUR, HOUR]]);
+  });
+
+  test(`${name} looks at the client's fetch once in each attempt`, async () => {
+    const sdk = client({ maxRetries: 1 });
+    const used = [];
+    const ways = ["east", "west"].map((way) => async () => { used.push(way); throw new Error("nothing is sent"); });
+    let looks = 0;
+    Object.defineProperty(sdk, "fetch", { get: () => ways[looks++ % 2] });
+    await assert.rejects(call(sdk), /nothing is sent/);
+    assert.deepEqual(used, ["east", "west"]);
+    assert.equal(looks, 2);
   });
 
   test(`${name} takes the dispatcher that a program's own class adds`, async () => {
@@ -455,8 +514,10 @@ for (const [name, call] of Object.entries(OTHERS)) {
 // In a process of its own, with a `Headers` of the program's, so that nothing has made
 // Node's dispatcher before the first request. Undici itself tells what limits it was given.
 // Not every Node takes a proxy from the environment.
-for (const proxied of process.allowedNodeEnvironmentFlags.has("--use-env-proxy") ? [false, true] : [false]) {
-  test(`the first request of a program waits an hour, too${proxied ? ", through a proxy" : ""}`, async (t) => {
+const ways = process.allowedNodeEnvironmentFlags.has("--use-env-proxy") ? ["direct", "proxied", "locked"] : ["direct", "locked"];
+for (const way of ways) {
+  test(`the first request of a program is ${way}`, async (t) => {
+    const proxied = way === "proxied";
     const paths = [];
     const answer = (request, response) => { paths.push(request.url); response.writeHead(418).end("{}"); };
     const server = createServer(answer).on("connect", (request, socket) => {
@@ -487,14 +548,24 @@ for (const proxied of process.allowedNodeEnvironmentFlags.has("--use-env-proxy")
       const baseUrl = ${JSON.stringify(proxied ? "http://gateway.test/v1" : `${address}/v1`)};
       const sdk = new TrustedRouter({ apiKey: "k", baseUrl, maxRetries: 0, telemetry: false });
       console.log(Symbol.for("undici.globalDispatcher.${PLACE}") in globalThis);
+      ${way === "locked" ? "Object.preventExtensions(globalThis);" : ""}
       for (const timeout of [undefined, 0]) {
         await sdk.messages({ model: "m", messages: [], timeout }).catch((error) => console.log(error.statusCode));
       }
+      try { console.log((await fetch(baseUrl)).status); } catch { console.log(503); }
     `;
     const env = { PATH: process.env.PATH, ...(proxied && { NODE_USE_ENV_PROXY: "1", HTTP_PROXY: address }) };
     const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", program], { env });
-    assert.deepEqual(stdout.trim().split("\n"), [String(proxied), `${HOUR} ${HOUR}`, "418", "0 0", "418"]);
-    assert.ok(paths.length > 0);
+    const said = stdout.trim().split("\n");
+    // Without a place for it, fetch uses a dispatcher that nobody else sees. Before
+    // undici 7, it cannot send at all then, with or without this SDK.
+    const status = way === "locked" ? said.at(-1) : "418";
+    const left = way === "locked" ? "undefined undefined" : null;
+    const expected = status === "418"
+      ? [left ?? `${HOUR} ${HOUR}`, "418", left ?? "0 0", "418", "418"]
+      : ["503", "503", "503"];
+    assert.deepEqual(said, [String(proxied), ...expected]);
+    assert.equal(paths.length > 0, status === "418");
   });
 }
 
@@ -532,5 +603,36 @@ for (const checkout of ["billingCheckout", "stablecoinCheckout"]) {
       return answer;
     }, {}, () => true);
     assert.equal(ended, reason);
+  });
+}
+
+for (const name of ["stablecoinCheckout", "fusion"]) {
+  test(`${name} takes a request whose timeout and signal are not its own properties`, async (t) => {
+    const stop = new AbortController();
+    stop.abort(new Error("aborted before"));
+    class Request {
+      amount = 25;
+      messages = [];
+      get signal() { return stop.signal; }
+    }
+    await assert.rejects(client()[name](new Request()), (error) => error === stop.signal.reason);
+    class Timed {
+      amount = 25;
+      messages = [];
+      get timeout() { return 1000; }
+    }
+    const tick = clock(t);
+    const silent = (url, { signal }) => new Promise((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason));
+    });
+    let ended = false;
+    const call = client({ fetchImpl: silent, maxRetries: 0 })[name](new Timed()).catch(() => { ended = true; });
+    await new Promise(setImmediate);
+    tick(999);
+    await new Promise(setImmediate);
+    assert.equal(ended, false);
+    tick(1);
+    await call;
+    assert.equal(ended, true);
   });
 }

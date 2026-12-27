@@ -47,13 +47,13 @@ import { collectCompletion, iterSseChunks, iterSseEvents } from "./internal/sse.
 import { resolveTelemetryEnabled } from "./internal/telemetry.js";
 import {
   baseUrls as inferenceBaseUrls,
-  clientFetch,
   metadataGetHeaders,
   newIdempotencyKey,
   parseRetryAfter,
   requestJson,
   requestStream,
 } from "./internal/transport.js";
+import { clientFetch } from "./internal/node-fetch.js";
 import { fetchTrustRelease } from "./internal/trust.js";
 
 import type {
@@ -377,6 +377,8 @@ export class TrustedRouter {
     maxCompletionTokens = null,
     maxToolCalls = null,
     preset = null,
+    timeout = null,
+    signal = null,
     ...params
   }: FusionRequest = EMPTY_FUSIONREQUEST): Promise<ChatCompletion> {
     return this.chatCompletions({
@@ -394,6 +396,8 @@ export class TrustedRouter {
           preset,
         }),
       ],
+      timeout,
+      signal,
       ...params,
     });
   }
@@ -688,11 +692,17 @@ export class TrustedRouter {
   }
 
   stablecoinCheckout(req: Omit<BillingCheckoutRequest, "paymentMethod">): Promise<Record<string, unknown>>;
-  stablecoinCheckout({ amount, ...params }: Omit<BillingCheckoutRequest, "paymentMethod"> = EMPTY_OMITBILLINGCHECKOUTREQUESTPAYMENTMETHOD) {
+  stablecoinCheckout({
+    amount,
+    workspaceId = null,
+    successUrl = null,
+    cancelUrl = null,
+    idempotencyKey = null,
+    timeout = null,
+    signal = null,
+  }: Omit<BillingCheckoutRequest, "paymentMethod"> = EMPTY_OMITBILLINGCHECKOUTREQUESTPAYMENTMETHOD) {
     return this.billingCheckout({
-      amount,
-      paymentMethod: "stablecoin",
-      ...params,
+      amount, paymentMethod: "stablecoin", workspaceId, successUrl, cancelUrl, idempotencyKey, timeout, signal,
     });
   }
 
