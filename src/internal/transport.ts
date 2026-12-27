@@ -741,6 +741,12 @@ function telemetrySink(ctx: TransportContext) {
 /** The functions that call Node's own fetch, and nothing else. */
 const nodesFetches = new WeakSet<object>();
 
+/** How Node's own fetch begins, and how it reaches undici: up to Node 20.11, and later. */
+const NODES_FETCH = new RegExp(
+  String.raw`^(async )?function fetch\(input, init = undefined\) \{` +
+  String.raw`(\s*return lazyUndici\(\)\.fetch\(input, init\);\s*\}$|[^]*require\('internal/deps/undici/undici'\))`,
+);
+
 /**
  * The fetch of a client. It is called as a plain function, never as a method of
  * the client: a browser's native fetch throws "Illegal invocation" when its
@@ -750,11 +756,11 @@ const nodesFetches = new WeakSet<object>();
  */
 export function clientFetch(fetchImpl: typeof fetch): typeof fetch {
   const call: typeof fetch = (input, init) => fetchImpl(input, init);
-  if (/internal\/deps\/undici\/undici|lazyUndici\(\)/.test(Function.prototype.toString.call(fetchImpl))) {
-    nodesFetches.add(call);
-  }
+  if (NODES_FETCH.test(Function.prototype.toString.call(fetchImpl))) nodesFetches.add(call);
   return call;
 }
+
+interface Dispatcher { dispatch(options: object, handler: object): unknown }
 
 /** What undici keeps in an object of its own, under a symbol of this name. */
 function kept(owner: object, name: string): unknown {
@@ -762,45 +768,48 @@ function kept(owner: object, name: string): unknown {
   return symbol && Reflect.get(owner, symbol);
 }
 
-/** Whether undici made this dispatcher as it is made for Node: with no option, and with nothing around it. */
-function isPlain(dispatcher: unknown): boolean {
-  if (!isRecord(dispatcher)) return false;
+/**
+ * Whether undici made this dispatcher without an option for its connections, and
+ * nothing is around it. Another agent, made now by the same class, is the measure.
+ */
+function isPlain(dispatcher: object): boolean {
   const kind: unknown = Object.getPrototypeOf(dispatcher);
-  if (!isRecord(kind) || dispatcher.dispatch !== kind.dispatch) return false;
-  const name = (kind.constructor as { name?: unknown } | undefined)?.name;
-  // With NODE_USE_ENV_PROXY, Node uses this one. Its options are those of its agents.
-  if (name === "EnvHttpProxyAgent") return isPlain(kept(dispatcher, "no proxy agent"));
-  const options = kept(dispatcher, "options");
-  const factory = kept(dispatcher, "factory");
-  return name === "Agent" && typeof factory === "function" && factory.name === "defaultFactory"
-    && isRecord(options) && Object.values(options).every((value) => value === undefined || value === Infinity);
+  const { constructor: Kind, dispatch } = kind as Dispatcher & { constructor: new () => object };
+  const parent: unknown = Object.getPrototypeOf(Kind);
+  if ((parent as { name?: unknown }).name !== "DispatcherBase") return false;
+  if ((dispatcher as Dispatcher).dispatch !== dispatch) return false;
+  // Node's own with NODE_USE_ENV_PROXY. It gives its options to each of its agents.
+  if (Kind.name === "EnvHttpProxyAgent") return isPlain(kept(dispatcher, "no proxy agent") as object);
+  if (Kind.name !== "Agent") return false;
+  const measure = new Kind();
+  const options = Object.entries(kept(dispatcher, "options") as object);
+  const usual = new Map(Object.entries(kept(measure, "options") as object));
+  return kept(dispatcher, "factory") === kept(measure, "factory")
+    && options.every(([name, value]) => value === usual.get(name));
 }
 
 /**
  * Node's own fetch gives up after five minutes without a word of the response,
  * and takes no option against it but a dispatcher. This one sends with the
  * dispatcher that fetch would have used, and changes only how long it waits
- * (0 is without limit). A dispatcher that the program chose, or that is not as
- * expected here, is left alone, with the limits that it has: then there is no
- * option for fetch.
+ * (0 is without limit). A dispatcher that is not as Node makes it is left alone,
+ * with the limits that it has: then there is no option for fetch.
  */
-function patience(waitMs: number): { dispatcher: object } | null {
-  const place = (number: 1 | 2): unknown => Reflect.get(globalThis, Symbol.for(`undici.globalDispatcher.${number}`));
-  const version = Number.parseInt(process.versions.undici ?? "", 10);
-  if (version > 8) return null; // Not known yet.
-  const own = place(version === 8 ? 2 : 1);
-  if (!isRecord(own) || typeof own.dispatch !== "function") return null;
-  // An undici 8 that the program imports puts its agent in the second place, and in
-  // the first, for the fetch of an older Node, a wrapper of it.
-  const kind: unknown = Object.getPrototypeOf(own);
-  const wraps = isRecord(kind) && (kind.constructor as { name?: unknown } | undefined)?.name === "Dispatcher1Wrapper";
-  if (!isPlain(wraps ? place(2) : own)) return null;
-  const { dispatch } = own;
+function patience(waitMs: number): { dispatcher: Dispatcher } | null {
+  const undici = Number.parseInt(process.versions.undici ?? "", 10);
+  if (undici > 8) return null; // Not known yet.
+  const place = Symbol.for(`undici.globalDispatcher.${undici === 8 ? 2 : 1}`);
+  const global: unknown = Reflect.get(globalThis, place);
+  const own = global as Dispatcher;
+  try {
+    if (!isPlain(own)) return null;
+  } catch {
+    return null; // Not made by undici at all.
+  }
   return {
     dispatcher: {
-      dispatch: (options: object, handler: object): unknown => Reflect.apply(
-        dispatch as () => unknown, own, [{ ...options, headersTimeout: waitMs, bodyTimeout: waitMs }, handler],
-      ),
+      dispatch: (options, handler) =>
+        own.dispatch({ ...options, headersTimeout: waitMs, bodyTimeout: waitMs }, handler),
     },
   };
 }
@@ -1018,10 +1027,10 @@ export async function performRequest(ctx: TransportContext, method: string, path
       };
       if (operation.signal) fetchInit.signal = operation.signal;
       if (_credentialFree) fetchInit.credentials = "omit";
-      if (_wholeAnswer && !ctx.gatewayPolicy && nodesFetches.has(ctx.fetch)) {
+      if (_wholeAnswer) {
         // With a `timeout` of the caller, the operation's own timer is the limit; 0 is none.
         const waitMs = timeout === null || Number.isNaN(timeout) ? DEFAULT_ANSWER_TIMEOUT_MS : 0;
-        const patient = patience(waitMs);
+        const patient = !ctx.gatewayPolicy && nodesFetches.has(ctx.fetch) ? patience(waitMs) : null;
         Object.assign(fetchInit, patient);
         recorder?.onSilenceLimit(patient === null ? 0 : waitMs);
       }

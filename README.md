@@ -434,10 +434,11 @@ Without a `timeout`, the limits of your runtime's `fetch` hold: on Node, five mi
 allows an answer an hour. So on Node they may wait an hour, or as long as the `timeout` that you give; `0` is
 no limit. `chatCompletions()` reads a stream for you, and a long answer needs nothing more there.
 
-That holds for Node's own `fetch` with its own connections (or, with `NODE_USE_ENV_PROXY`, those to a proxy).
-Whatever your program puts in their place keeps its limits: a `fetchImpl`, another global `fetch`, or a global
-dispatcher of undici that has options. Such a dispatcher too gives up after five minutes, unless you set its
-`headersTimeout` and `bodyTimeout`: `new ProxyAgent({ uri, headersTimeout: 3_600_000, bodyTimeout: 3_600_000 })`.
+That holds for Node's own `fetch` over an ordinary `Agent` of undici, as Node has it, or an `EnvHttpProxyAgent`, as
+with `NODE_USE_ENV_PROXY`, whichever proxies it names. Whatever else your program puts in their place keeps its
+limits: a `fetchImpl`, another global `fetch`, or a global dispatcher of another kind or with options for its
+connections. (On Node before 26, importing undici 8 can put one there.) Such a dispatcher too gives up after five
+minutes, unless you set its limits: `new ProxyAgent({ uri, headersTimeout: 3_600_000, bodyTimeout: 3_600_000 })`.
 Other runtimes keep their limits as well. With a `gatewayPolicy`, inference goes over a connection of the SDK's
 own, and your `timeout` is its only limit.
 
