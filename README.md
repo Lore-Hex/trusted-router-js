@@ -432,10 +432,13 @@ Every chat method (and `request()` for ad-hoc paths) accepts:
 Without a `timeout`, the limits of your runtime's `fetch` hold: on Node, five minutes without a byte.
 `messages()` and `responses()` are not streamed: nothing arrives before the answer is complete, and the gateway
 allows an answer an hour. So on Node they may wait an hour, or as long as the `timeout` that you give; `0` is
-no limit. `chatCompletions()` reads a stream for you, and a long answer needs nothing more there. A `fetchImpl`
-of your own keeps its limits, and so do other runtimes and an undici dispatcher that you set with a
-`headersTimeout` or `bodyTimeout`. With a `gatewayPolicy`, inference goes over a connection of the SDK's own,
-and your `timeout` is its only limit.
+no limit. `chatCompletions()` reads a stream for you, and a long answer needs nothing more there.
+
+That holds for Node's own `fetch`. A `fetchImpl` of your own, or a `fetch` that your program put in the place of
+Node's, keeps its limits, and so do other runtimes. If you set a global dispatcher of undici, it is used, and a
+`headersTimeout` or `bodyTimeout` that you gave it counts; one that is not an `Agent`, a `Pool` or an agent for a
+proxy keeps the limits that it has. With a `gatewayPolicy`, inference goes over a connection of the SDK's own, and
+your `timeout` is its only limit.
 
 ```js
 await client.billingCheckout({

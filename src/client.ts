@@ -47,6 +47,7 @@ import { collectCompletion, iterSseChunks, iterSseEvents } from "./internal/sse.
 import { resolveTelemetryEnabled } from "./internal/telemetry.js";
 import {
   baseUrls as inferenceBaseUrls,
+  isNodesFetch,
   metadataGetHeaders,
   newIdempotencyKey,
   parseRetryAfter,
@@ -98,8 +99,8 @@ export class TrustedRouter {
   declare controlBaseUrl: string;
   declare workspaceId: string | null;
   declare fetch: TrustedRouterFetch;
-  /** Whether `fetch` is the runtime's own, not one that the caller gave. */
-  declare readonly usesRuntimeFetch: boolean;
+  /** Whether `fetch` is Node's own, not one that the program gave or put in its place. */
+  declare readonly usesNodesFetch: boolean;
   declare defaultHeaders: Record<string, string>;
   declare maxRetries: number;
   declare regionalFailover: boolean;
@@ -166,7 +167,7 @@ export class TrustedRouter {
     // a browser's native fetch throws "Illegal invocation" when its receiver
     // is not the global object.
     this.fetch = (input, init) => fetchImpl(input, init);
-    this.usesRuntimeFetch = fetchImpl === globalThis.fetch;
+    this.usesNodesFetch = isNodesFetch(fetchImpl);
     if (gatewayPolicy) this.gatewayPolicy = structuredClone(gatewayPolicy);
     this.defaultHeaders = headers;
     this.maxRetries = Math.max(0, Number.isFinite(maxRetries) ? maxRetries : 0);
@@ -578,6 +579,7 @@ export class TrustedRouter {
     instructions = null,
     workspaceId = null,
     idempotencyKey = null,
+    timeout = null,
     signal = null,
     ...params
   }: ResponsesRequest = EMPTY_RESPONSESREQUEST): Promise<ResponseInputTokens> {
@@ -591,6 +593,7 @@ export class TrustedRouter {
       }),
       workspaceId,
       idempotencyKey: idempotencyKey ?? newIdempotencyKey(),
+      timeout,
       signal,
     }));
   }
