@@ -216,6 +216,10 @@ for (const [name, call] of Object.entries(ANSWERS)) {
       [new Agent(), false],
       [new Agent({ headersTimeout: 100 }), true],
       [new Agent({ bodyTimeout: 0 }), true],
+      // Undici's own limits, but the program names them.
+      [new Agent({ headersTimeout: 300_000 }), true],
+      [new Agent({ bodyTimeout: 300_000 }), true],
+      [new Agent({ headersTimeout: 300_000, bodyTimeout: 300_000 }), true],
       [new Agent({ connections: 1 }), true],
       [new Agent({ factory: (origin, options) => new Agent(origin, options) }), true],
       [new Agent({ factory: defaultFactory }), true],
@@ -319,6 +323,61 @@ for (const [name, call] of Object.entries(ANSWERS)) {
     await assert.rejects(call(sdk), /nothing is sent/);
     assert.deepEqual(used, ["east", "west"]);
     assert.equal(looks, 2);
+  });
+
+  test(`${name} takes the client's fetch however it is called`, async () => {
+    const sdk = client();
+    let by;
+    sdk.fetch = Object.setPrototypeOf(async function answer() {
+      by = this;
+      return new Response(JSON.stringify({ id: "r", object: "response", status: "completed", output: [] }));
+    }, null);
+    await call(sdk);
+    assert.equal(by, sdk);
+  });
+
+  test(`${name} takes one look at a dispatcher that gives each to the next of several`, async () => {
+    const taken = [];
+    const several = ["A", "B", "C"].map((one) => () => { taken.push(one); throw new Error("nothing is sent"); });
+    let looks = 0;
+    const next = () => several[looks++ % several.length];
+    const seen = [
+      new Proxy(new Agent(), { get: (target, key) => (key === "dispatch" ? next() : Reflect.get(target, key)) }),
+      Object.defineProperty(new Agent(), "dispatch", { get: next }),
+      new (class extends Agent { get dispatch() { return next(); } })(),
+    ];
+    for (const dispatcher of seen) {
+      looks = 0;
+      await asked(() => call(client({ maxRetries: 2 })), { [PLACE]: dispatcher });
+      assert.deepEqual(taken.splice(0), ["A", "B", "C"]);
+    }
+  });
+
+  test(`${name} goes to the dispatcher that is there when it sends`, async () => {
+    // The program changes it, sooner or later after the call.
+    for (let later = 0; later < 30; later += 1) {
+      for (const [fresh, limits] of [[new Agent(), [HOUR, HOUR]], [new Agent({ bodyTimeout: 100 }), NONE]]) {
+        const old = new Agent();
+        const seen = await asked(async () => {
+          const answer = call(client());
+          answer.catch(() => {});
+          for (let step = 0; step < later; step += 1) await null;
+          globalThis[placeOf(PLACE)] = fresh;
+          return answer;
+        }, { [PLACE]: old });
+        assert.deepEqual(waits(seen), [seen[0].by === old ? [HOUR, HOUR] : limits]);
+        assert.ok([old, fresh].includes(seen[0].by));
+        if (later === 0) assert.equal(seen[0].by, fresh);
+      }
+    }
+  });
+
+  test(`${name} does not look at the client's fetch if a gateway is checked`, async () => {
+    const stop = new AbortController();
+    stop.abort(new Error("aborted before"));
+    const sdk = client({ baseUrl: "https://gateway.test/v1", gatewayPolicy: { imageDigest: `sha256:${"a".repeat(64)}` } });
+    Object.defineProperty(sdk, "fetch", { get() { throw new Error("fetch disabled"); } });
+    await assert.rejects(call(sdk, { signal: stop.signal }), (error) => error === stop.signal.reason);
   });
 
   test(`${name} takes the dispatcher that a program's own class adds`, async () => {
@@ -606,7 +665,22 @@ for (const checkout of ["billingCheckout", "stablecoinCheckout"]) {
   });
 }
 
-for (const name of ["stablecoinCheckout", "fusion"]) {
+test("stablecoinCheckout sends what a request of another kind says", async () => {
+  // As before: the type has no paymentMethod, but a value can have one.
+  let sent;
+  const fetchImpl = async (url, { body }) => { sent = JSON.parse(body); return new Response("{}"); };
+  for (const [more, method] of [[{}, "stablecoin"], [{ paymentMethod: "card" }, "card"]]) {
+    await client({ fetchImpl }).stablecoinCheckout({ amount: 25, ...more });
+    assert.equal(sent.payment_method, method);
+  }
+});
+
+for (const [name, call] of [
+  ["stablecoinCheckout", (sdk, options) => sdk.stablecoinCheckout(options)],
+  ["fusion", (sdk, options) => sdk.fusion(options)],
+  ["request", (sdk, options) => sdk.request("GET", "/models", options)],
+  ["rawRequest", (sdk, options) => sdk.rawRequest("GET", "/models", options)],
+]) {
   test(`${name} takes a request whose timeout and signal are not its own properties`, async (t) => {
     const stop = new AbortController();
     stop.abort(new Error("aborted before"));
@@ -615,7 +689,7 @@ for (const name of ["stablecoinCheckout", "fusion"]) {
       messages = [];
       get signal() { return stop.signal; }
     }
-    await assert.rejects(client()[name](new Request()), (error) => error === stop.signal.reason);
+    await assert.rejects(call(client(), new Request()), (error) => error === stop.signal.reason);
     class Timed {
       amount = 25;
       messages = [];
@@ -626,13 +700,13 @@ for (const name of ["stablecoinCheckout", "fusion"]) {
       signal.addEventListener("abort", () => reject(signal.reason));
     });
     let ended = false;
-    const call = client({ fetchImpl: silent, maxRetries: 0 })[name](new Timed()).catch(() => { ended = true; });
+    const answer = call(client({ fetchImpl: silent }), new Timed()).catch(() => { ended = true; });
     await new Promise(setImmediate);
     tick(999);
     await new Promise(setImmediate);
     assert.equal(ended, false);
     tick(1);
-    await call;
+    await answer;
     assert.equal(ended, true);
   });
 }

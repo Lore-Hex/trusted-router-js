@@ -85,7 +85,7 @@ import {
 // The context is the facade's live state; narrower helpers require only the
 // fields they read. Keep the runtime dependency cycle with errors unchanged.
 import type { BodySettlement, StreamLifecycle, TelemetrySink } from "./telemetry.js";
-import { patience } from "./node-fetch.js";
+import { loadTools, waitUpTo } from "./node-fetch.js";
 import { needsVerifiedInference } from "./verified-inference.js";
 
 export type HeaderSource = HeadersInit | Record<string, unknown> | null | undefined;
@@ -942,7 +942,6 @@ export async function performRequest(ctx: TransportContext, method: string, path
     let decision!: { move: boolean; retryAfter: number | null };
     let response = null;
     try {
-      const { fetch } = ctx;
       const fetchInit: RequestInit = {
         ...rest,
         method,
@@ -953,17 +952,21 @@ export async function performRequest(ctx: TransportContext, method: string, path
       };
       if (operation.signal) fetchInit.signal = operation.signal;
       if (_credentialFree) fetchInit.credentials = "omit";
-      if (_wholeAnswer) {
-        // With a `timeout` of the caller, the operation's own timer is the limit; 0 is none.
-        const waitMs = timeout === null || Number.isNaN(timeout) ? DEFAULT_ANSWER_TIMEOUT_MS : 0;
-        const chosen = ctx.gatewayPolicy ?? (rest as { dispatcher?: unknown }).dispatcher;
-        const patient = chosen == null ? await patience(fetch, waitMs) : null;
-        Object.assign(fetchInit, patient);
-        recorder?.onSilenceLimit(patient === null ? 0 : waitMs);
+      if (isInferenceRequest && ctx.gatewayPolicy) {
+        const { verifiedInference } = await import("./verified-inference.js");
+        response = await verifiedInference(url, fetchInit, ctx.gatewayPolicy);
+      } else {
+        if (_wholeAnswer) await loadTools();
+        // Read once: a getter of the program may give another one each time.
+        const { fetch } = ctx;
+        if (_wholeAnswer && (rest as { dispatcher?: unknown }).dispatcher == null) {
+          // With a `timeout` of the caller, the operation's own timer is the limit; 0 is none.
+          const waitMs = timeout === null || Number.isNaN(timeout) ? DEFAULT_ANSWER_TIMEOUT_MS : 0;
+          recorder?.onSilenceLimit(0);
+          waitUpTo(waitMs, fetch, fetchInit, () => { recorder?.onSilenceLimit(waitMs); });
+        }
+        response = await Reflect.apply(fetch, ctx, [url, fetchInit]);
       }
-      response = isInferenceRequest && ctx.gatewayPolicy
-        ? await (await import("./verified-inference.js")).verifiedInference(url, fetchInit, ctx.gatewayPolicy)
-        : await fetch.call(ctx, url, fetchInit);
     } catch (error) {
       // A caller cancellation is terminal and is NOT a fact about the host:
       // recording one would put a false po=/pc=/ph= claim on the wire and burn
@@ -1053,5 +1056,6 @@ export async function requestJson(ctx: TransportContext, method: string, path: s
 
 /** Streaming-open mode: hand back the terminal Response undrained. */
 export async function requestStream(ctx: TransportContext, method: string, path: string, init: TransportRequestInit = {}): Promise<Response> {
-  return performRequest(ctx, method, path, { ...init, _streaming: true });
+  const { timeout = null, signal = null } = init; // They may not be its own properties.
+  return performRequest(ctx, method, path, { ...init, timeout, signal, _streaming: true });
 }

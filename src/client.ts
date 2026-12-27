@@ -692,17 +692,13 @@ export class TrustedRouter {
   }
 
   stablecoinCheckout(req: Omit<BillingCheckoutRequest, "paymentMethod">): Promise<Record<string, unknown>>;
-  stablecoinCheckout({
-    amount,
-    workspaceId = null,
-    successUrl = null,
-    cancelUrl = null,
-    idempotencyKey = null,
-    timeout = null,
-    signal = null,
-  }: Omit<BillingCheckoutRequest, "paymentMethod"> = EMPTY_OMITBILLINGCHECKOUTREQUESTPAYMENTMETHOD) {
+  stablecoinCheckout({ amount, timeout = null, signal = null, ...params }: Omit<BillingCheckoutRequest, "paymentMethod"> = EMPTY_OMITBILLINGCHECKOUTREQUESTPAYMENTMETHOD) {
     return this.billingCheckout({
-      amount, paymentMethod: "stablecoin", workspaceId, successUrl, cancelUrl, idempotencyKey, timeout, signal,
+      amount,
+      paymentMethod: "stablecoin",
+      timeout,
+      signal,
+      ...params,
     });
   }
 

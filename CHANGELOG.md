@@ -11,7 +11,9 @@
   more there. The new `DEFAULT_ANSWER_TIMEOUT_MS` is the hour.
 - `responsesInputTokens()`, `billingCheckout()` and `stablecoinCheckout()` obey their `timeout`, and the two
   checkouts their `signal`. They ignored them.
-- A `timeout` of more than 24 days counts as 24 days. It ended a call at once.
+- `rawRequest()`, `fusion()` and `stablecoinCheckout()` take a `timeout` and a `signal` that an object of a class
+  has from its class (a getter, say). They lost them.
+- A `timeout` of more than 2,147,483,647 ms (almost 25 days) counts as that. It ended a call at once.
 - TypeScript now reports `minPrivacy`, `maxPrice`, `allowFallbacks`, `requireParameters` and `dataCollection` in
   a simple `provider` object for `embeddings()`, and a `ProviderPreferencesOptions` that is given there directly.
   The API refuses requests with these names, though the type allowed them. Give

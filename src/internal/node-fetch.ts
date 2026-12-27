@@ -2,7 +2,6 @@
 // a word of the response, and takes no option against that but a dispatcher.
 
 type Fetch = typeof globalThis.fetch;
-type TextOf = (value: unknown) => string;
 type Send = (options: object, handler: object) => unknown;
 interface Dispatcher {
   dispatch: Send;
@@ -24,18 +23,30 @@ export function clientFetch(fetchImpl: Fetch): Fetch {
   return call;
 }
 
-let reader: Promise<TextOf> | undefined;
+/** What it takes to look at a function or an object without a word to the program. */
+interface Tools {
+  textOf(value: unknown): string;
+  isProxy(value: unknown): boolean;
+}
+let tools: Tools | undefined;
 
 /**
- * Reads the source text of functions. There are packages (Sentry's is one) that
- * change `Function.prototype.toString` so that what they wrapped still looks as
- * before. So this takes the one of a new realm, where nobody has been.
+ * Loads what `waitUpTo` needs, on Node. There are packages (Sentry's is one) that change
+ * `Function.prototype.toString` so that what they wrapped still looks as before. So this
+ * takes the one of a new realm, where nobody has been.
  */
-async function sourceReader(): Promise<TextOf> {
-  const name = "node:vm"; // Not a literal, so that a bundler for browsers does not look for it.
-  const found: unknown = process.getBuiltinModule?.(name) ?? await import(name);
-  const own: unknown = (found as typeof import("node:vm")).runInNewContext("Function.prototype.toString");
-  return (value) => (own as () => string).call(value);
+export async function loadTools(): Promise<void> {
+  try {
+    if (tools || !process.versions.undici) return;
+    // The names are not literals there, so that a bundler for browsers does not look for them.
+    const load = async (name: string): Promise<unknown> => process.getBuiltinModule?.(name) ?? await import(name);
+    const { runInNewContext } = await load("node:vm") as typeof import("node:vm");
+    const { types } = await load("node:util") as typeof import("node:util");
+    const toString: unknown = runInNewContext("Function.prototype.toString");
+    tools = { textOf: (value) => (toString as () => string).call(value), isProxy: types.isProxy };
+  } catch {
+    // Nothing here tells of Node. Its fetch keeps the limits that it has.
+  }
 }
 
 /** How Node's own fetch begins, and how it reaches undici: up to Node 20.11, and later. */
@@ -54,43 +65,54 @@ function kept(owner: object, name: string): unknown {
 }
 
 /**
+ * Whether this sends by undici's own `dispatch`. A proxy or a getter is not even asked
+ * for it: it may count that, as one does that gives each request to the next of several.
+ */
+function sendsAsUndici(dispatcher: Dispatcher): boolean {
+  if (tools!.isProxy(dispatcher)) return false;
+  let owner: unknown = dispatcher;
+  while (!Object.hasOwn(owner as object, "dispatch")) owner = Object.getPrototypeOf(owner);
+  return UNDICIS_DISPATCH.test(tools!.textOf(Object.getOwnPropertyDescriptor(owner, "dispatch")!.value));
+}
+
+/**
  * Whether undici made this dispatcher without an option for its connections, and
  * nothing is around it. Another agent, made now by the same class, is the measure.
  */
-function isPlain(dispatcher: Dispatcher, textOf: TextOf): boolean {
+function isPlain(dispatcher: Dispatcher): boolean {
+  if (!sendsAsUndici(dispatcher)) return false;
   const kind: unknown = Object.getPrototypeOf(dispatcher);
   const { constructor: Kind } = kind as { constructor: new () => Dispatcher };
   const parent: unknown = Object.getPrototypeOf(Kind);
   if ((parent as { name?: unknown }).name !== "DispatcherBase") return false;
-  if (!UNDICIS_DISPATCH.test(textOf(dispatcher.dispatch))) return false;
   if (Kind.name === "EnvHttpProxyAgent") {
     // Node's own with NODE_USE_ENV_PROXY. It gives its options to each of its agents.
     const [direct, ...proxies] = ["no proxy agent", "http proxy agent", "https proxy agent"]
       .map((name) => kept(dispatcher, name) as Dispatcher);
-    return !dispatcher.interceptors && isPlain(direct!, textOf)
-      && proxies.every((proxy) => UNDICIS_DISPATCH.test(textOf(proxy.dispatch)));
+    return !dispatcher.interceptors && isPlain(direct!) && proxies.every(sendsAsUndici);
   }
   if (Kind.name !== "Agent") return false;
   const measure = new Kind();
   const options = Object.entries(kept(dispatcher, "options") as object);
   const usual = new Map(Object.entries(kept(measure, "options") as object));
-  if (kept(dispatcher, "factory") !== kept(measure, "factory")) return false;
-  if (!options.every(([name, value]) => value === usual.get(name))) return false;
-  return (dispatcher.interceptors ?? []).map(textOf).join() === (measure.interceptors ?? []).map(textOf).join();
+  const around = ({ interceptors = [] }: Dispatcher) => interceptors.map(tools!.textOf).join();
+  return kept(dispatcher, "factory") === kept(measure, "factory")
+    && options.every(([name, value]) => value === usual.get(name))
+    && around(dispatcher) === around(measure);
 }
 
-/** The dispatcher that Node's own fetch uses. There is none before undici's first use. */
+/** The dispatcher that Node's own fetch uses, where undici could put it there. */
 function nodesDispatcher(): Dispatcher | undefined {
   const undici = Number.parseInt(process.versions.undici!, 10);
-  if (undici > 8) throw new Error("Not known yet.");
+  if (undici > 8) return undefined; // Not known yet.
   const own: unknown = Reflect.get(globalThis, Symbol.for(`undici.globalDispatcher.${undici === 8 ? 2 : 1}`));
   return own as Dispatcher | undefined;
 }
 
 /**
- * The option that lets a client's fetch wait so many milliseconds (0 is without
- * limit) for a response, and for each part of it, or null. It sends with the
- * dispatcher that fetch would have used, and changes nothing else.
+ * Lets this fetch of a client wait so many milliseconds (0 is without limit) for a
+ * response, and for each part of it, and calls `done` when it does. The request goes
+ * to the dispatcher that fetch would have used, and nothing else changes.
  *
  * A fetch that is not Node's own, but one that the program wrapped around it or put
  * in its place, may choose its own dispatcher and is left alone. So is the one of
@@ -98,22 +120,25 @@ function nodesDispatcher(): Dispatcher | undefined {
  * be seen from here, and a dispatcher that is not as Node makes it: they keep the
  * limits that they have.
  */
-export async function patience(fetch: Fetch, waitMs: number): Promise<{ dispatcher: Dispatcher } | null> {
-  try {
-    const implementation = implementations.get(fetch);
-    if (!process.versions.undici || !(implementation instanceof Function)) return null;
-    const textOf = await (reader ??= sourceReader());
-    if (!NODES_FETCH.test(textOf(implementation))) return null;
-    const own = nodesDispatcher();
-    // Without one yet, fetch makes it before it sends, if it can.
-    if (own ? !isPlain(own, textOf) : !Object.isExtensible(globalThis)) return null;
-    return {
-      dispatcher: {
-        dispatch: (options, handler) => (own ?? nodesDispatcher()!)
-          .dispatch({ ...options, headersTimeout: waitMs, bodyTimeout: waitMs }, handler),
-      },
-    };
-  } catch {
-    return null; // Not made by undici at all, or nothing here tells of Node.
-  }
+export function waitUpTo(waitMs: number, fetch: Fetch, init: RequestInit, done: () => void): void {
+  const implementation = implementations.get(fetch);
+  if (!tools || !implementation || !NODES_FETCH.test(tools.textOf(implementation))) return;
+  if (!(implementation instanceof Function)) return;
+  Object.defineProperty(init, "dispatcher", {
+    configurable: true,
+    enumerable: true,
+    // Fetch reads it at once, where it would take its own. It has made that by then.
+    get(): Dispatcher | undefined {
+      try {
+        const own = nodesDispatcher();
+        if (!own || !isPlain(own)) return undefined;
+        done();
+        return {
+          dispatch: (options, handler) => own.dispatch({ ...options, headersTimeout: waitMs, bodyTimeout: waitMs }, handler),
+        };
+      } catch {
+        return undefined; // Not made by undici at all.
+      }
+    },
+  });
 }
