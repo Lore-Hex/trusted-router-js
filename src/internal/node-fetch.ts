@@ -32,9 +32,11 @@ let tools: Tools | undefined;
 let loading: Promise<void> | undefined;
 
 /** Loads what `waitUpTo` needs, on Node, once for all calls. */
-export function loadTools(): Promise<void> {
+export async function loadTools(): Promise<void> {
+  if (tools) return;
   loading ??= load();
-  return loading;
+  await loading;
+  loading = undefined; // It would keep what the program stored for its first call (in an AsyncLocalStorage).
 }
 
 /**

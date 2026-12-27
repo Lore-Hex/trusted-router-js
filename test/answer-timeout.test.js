@@ -19,16 +19,16 @@ const ANSWERS = {
   responses: (client, options) => client.responses({ model: "m", input: "hi", ...options }),
 };
 const OTHERS = {
-  chatCompletions: (client) => client.chatCompletions({ model: "m", messages: MESSAGES }),
-  chatCompletionsText: (client) => drain(client.chatCompletionsText({ model: "m", messages: MESSAGES })),
-  fusion: (client) => client.fusion({ messages: MESSAGES }),
-  chatCompletionsChunks: (client) => drain(client.chatCompletionsChunks({ model: "m", messages: MESSAGES })),
-  chatCompletionsRawStream: (client) => drain(client.chatCompletionsRawStream({ model: "m", messages: MESSAGES })),
-  responsesEvents: (client) => drain(client.responsesEvents({ model: "m", input: "hi" })),
-  responsesRawStream: (client) => drain(client.responsesRawStream({ model: "m", input: "hi" })),
-  embeddings: (client) => client.embeddings({ model: "m", input: "hi" }),
+  chatCompletions: (client, options) => client.chatCompletions({ model: "m", messages: MESSAGES, ...options }),
+  chatCompletionsText: (client, options) => drain(client.chatCompletionsText({ model: "m", messages: MESSAGES, ...options })),
+  fusion: (client, options) => client.fusion({ messages: MESSAGES, ...options }),
+  chatCompletionsChunks: (client, options) => drain(client.chatCompletionsChunks({ model: "m", messages: MESSAGES, ...options })),
+  chatCompletionsRawStream: (client, options) => drain(client.chatCompletionsRawStream({ model: "m", messages: MESSAGES, ...options })),
+  responsesEvents: (client, options) => drain(client.responsesEvents({ model: "m", input: "hi", ...options })),
+  responsesRawStream: (client, options) => drain(client.responsesRawStream({ model: "m", input: "hi", ...options })),
+  embeddings: (client, options) => client.embeddings({ model: "m", input: "hi", ...options }),
   responsesInputTokens: (client, options) => client.responsesInputTokens({ model: "m", input: "hi", ...options }),
-  request: (client) => client.request("POST", "/messages", { body: {} }),
+  request: (client, options) => client.request("POST", "/messages", { body: {}, ...options }),
   models: (client) => client.models(),
 };
 
@@ -576,7 +576,9 @@ for (const [name, call] of Object.entries({
 
 for (const [name, call] of Object.entries(OTHERS)) {
   test(`${name} keeps the runtime's own limits, and has no other`, async (t) => {
-    assert.deepEqual(waits(await asked(() => call(client()))), [NONE]);
+    for (const options of [{}, { timeout: 0 }, { timeout: 5_400_000 }]) {
+      assert.deepEqual(waits(await asked(() => call(client(), options))), [NONE]);
+    }
     const pass = clock(t);
     let ended = false;
     let before;
@@ -694,18 +696,36 @@ for (const checkout of ["billingCheckout", "stablecoinCheckout"]) {
   });
 }
 
-test("rawRequest reads each option once, and needs none", async () => {
-  const sdk = client({ fetchImpl: async (url, { signal }) => { signal?.throwIfAborted(); return new Response("{}"); } });
-  const reads = [];
-  let active;
-  const options = {
-    get timeout() { reads.push("timeout"); return 1000; },
-    // Each request ends the one before.
-    get signal() { reads.push("signal"); active?.abort(); active = new AbortController(); return active.signal; },
-  };
-  assert.equal((await sdk.rawRequest("GET", "/models", options)).status, 200);
-  assert.deepEqual(reads.sort(), ["signal", "timeout"]);
-  assert.equal((await sdk.rawRequest("GET", "/models", null)).status, 200);
+// Up to Node 22, a rest beside the name of a property reads it twice, if it has a getter
+// that was defined later. That holds only for objects of one shape: so all have these.
+const reads = [];
+let active;
+const LIMITS = {
+  timeout: { enumerable: true, get() { reads.push("timeout"); return 1000; } },
+  // Each request ends the one before.
+  signal: { enumerable: true, get() { reads.push("signal"); active?.abort(); active = new AbortController(); return active.signal; } },
+};
+for (const [name, call] of [
+  ["stablecoinCheckout", (sdk, options) => sdk.stablecoinCheckout(options)],
+  ["fusion", (sdk, options) => sdk.fusion(options)],
+  ["rawRequest", (sdk, options) => sdk.rawRequest("GET", "/models", options)],
+  ["responsesInputTokens", (sdk, options) => sdk.responsesInputTokens(options)],
+]) {
+  test(`${name} reads each limit once`, async () => {
+    for (const limits of [Object.defineProperties({}, LIMITS), Object.create(Object.defineProperties({}, LIMITS))]) {
+      const signals = [];
+      const fetchImpl = async (url, { signal }) => { signals.push(signal.aborted); throw new Error("nothing is sent"); };
+      reads.length = 0;
+      await assert.rejects(call(client({ fetchImpl }), Object.assign(limits, { messages: [], input: "hi" })), /nothing is sent/);
+      assert.deepEqual(signals, [false]);
+      assert.deepEqual(reads.sort(), ["signal", "timeout"]);
+    }
+  });
+}
+
+test("rawRequest needs no options", async () => {
+  const sdk = client({ fetchImpl: async () => new Response("{}") });
+  for (const options of [undefined, null, {}]) assert.equal((await sdk.rawRequest("GET", "/models", options)).status, 200);
 });
 
 test("what it takes to look at fetch is loaded once", async (t) => {

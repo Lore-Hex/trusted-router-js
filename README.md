@@ -439,7 +439,8 @@ call with all its attempts, and `0` is no limit at all. The longest `timeout` is
 That holds for Node's own `fetch` over an ordinary `Agent` of undici, or over an `EnvHttpProxyAgent`, as
 `NODE_USE_ENV_PROXY` puts one there: Node's, or one that you made without limits or other options for its connections.
 Whatever else your program puts in their place keeps its limits: a `fetchImpl`, another global `fetch`, or a global
-dispatcher of another kind or with such options. (On Node before 26, importing undici 8 can put one there.) Such a
+dispatcher of another kind or with such options. (On Node before 26, importing undici 8 can put one there. An undici
+that a bundler put into your program is another kind, too, if the bundler gave its classes new names.) Such a
 dispatcher too gives up after five minutes, unless you set its limits, as in `setGlobalDispatcher(new Agent({
 headersTimeout: 3_600_000, bodyTimeout: 3_600_000 }))`. Other runtimes keep their limits as well. With a
 `gatewayPolicy`, inference goes over a connection of the SDK's own. Your `timeout` is then the only limit for the

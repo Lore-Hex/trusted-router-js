@@ -21,3 +21,14 @@ export function requireRecord(value: unknown): Record<string, unknown> {
 export function errorText(error: unknown): string {
   return isRecord(error) && typeof error.message === "string" ? error.message : String(error);
 }
+
+/**
+ * The options of these names that a copy of the options lacks, though they have them
+ * (from their class, say). Each option is read once then, here or for the copy. Taking
+ * these out by name, beside a rest, does not do that: Node 20 and 22 may read twice.
+ */
+export function leftBehind<T extends object, K extends keyof T>(options: T, copy: object, ...names: K[]): Partial<Pick<T, K>> {
+  const found: Partial<Pick<T, K>> = {};
+  for (const name of names) if (!Object.hasOwn(copy, name) && name in options) found[name] = options[name];
+  return found;
+}

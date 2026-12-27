@@ -66,7 +66,7 @@
  *      across SDKs — moved verbatim, never "fixed", never tested.
  */
 
-import { isRecord, ownProperty, errorText } from "./records.js";
+import { isRecord, leftBehind, ownProperty, errorText } from "./records.js";
 import { InternalError, jsonOrThrow } from "./errors.js";
 import {
   ALIAS_API_BASE_URLS,
@@ -1056,7 +1056,10 @@ export async function requestJson(ctx: TransportContext, method: string, path: s
 
 /** Streaming-open mode: hand back the terminal Response undrained. */
 export async function requestStream(ctx: TransportContext, method: string, path: string, init: TransportRequestInit | null = {}): Promise<Response> {
-  // Not only its own properties, and each is read once.
-  const { timeout = null, signal = null, ...rest } = init ?? {};
-  return performRequest(ctx, method, path, { ...rest, timeout, signal, _streaming: true });
+  const own = { ...init };
+  return performRequest(ctx, method, path, {
+    ...own,
+    ...leftBehind(init ?? {}, own, "timeout", "signal"),
+    _streaming: true,
+  });
 }
