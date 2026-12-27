@@ -256,6 +256,18 @@ export interface ProviderPreferencesOptions {
   maxPrice?: Record<string, unknown> | null;
 }
 
+/**
+ * Provider preferences as a request sends them: a `ProviderPreferences`, or a plain object, in which you use the API's
+ * names, such as `min_privacy`. The API refuses the five names below. `new ProviderPreferences(...)` takes them.
+ */
+export type ProviderPreferencesBody = (ProviderPreferences | ProviderPreferencesOptions) & {
+  allowFallbacks?: never;
+  requireParameters?: never;
+  dataCollection?: never;
+  minPrivacy?: never;
+  maxPrice?: never;
+};
+
 // ---- client -------------------------------------------------------------
 
 export type TrustedRouterHeaders = HeadersInit;
@@ -438,7 +450,7 @@ export interface EmbeddingsRequest extends PerCallOptions {
   sessionId?: string | null;
   trace?: Record<string, unknown> | null;
   tags?: RequestTags | null;
-  provider?: ProviderPreferences | ProviderPreferencesOptions | null;
+  provider?: ProviderPreferencesBody | null;
 }
 
 export interface MessagesRequest extends PerCallOptions {

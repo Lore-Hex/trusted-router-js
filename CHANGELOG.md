@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- TypeScript now reports `minPrivacy`, `maxPrice`, `allowFallbacks`, `requireParameters` and `dataCollection` in
+  a simple `provider` object for `embeddings()`, and a `ProviderPreferencesOptions` that is given there directly.
+  The API refuses requests with these names, though the type allowed them. Give
+  `new ProviderPreferences({ minPrivacy: "zdr" })`, or use the API's names, such as `min_privacy`. TypeScript does
+  not see such a name everywhere: a generic spread or a value that is typed as a `ProviderPreferences`, say, can
+  still hide one. A type of your own that is made from the type of `provider` can change with it. What is sent has
+  not changed.
+
 ## 0.14.3
 
 - The README calls sealed batches and sealed Pool orders end-to-end encrypted. In a sealed
