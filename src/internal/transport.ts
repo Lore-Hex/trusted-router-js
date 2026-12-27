@@ -66,10 +66,11 @@
  *      across SDKs — moved verbatim, never "fixed", never tested.
  */
 
-import { isRecord, ownProperty, errorText } from "./records.js";
+import { isRecord, leftBehind, ownProperty, errorText } from "./records.js";
 import { InternalError, jsonOrThrow } from "./errors.js";
 import {
   ALIAS_API_BASE_URLS,
+  DEFAULT_ANSWER_TIMEOUT_MS,
   DEFAULT_API_BASE_URL,
   REGION_BASE_URLS,
   VERSION,
@@ -84,6 +85,7 @@ import {
 // The context is the facade's live state; narrower helpers require only the
 // fields they read. Keep the runtime dependency cycle with errors unchanged.
 import type { BodySettlement, StreamLifecycle, TelemetrySink } from "./telemetry.js";
+import { loadTools, waitUpTo } from "./node-fetch.js";
 import { needsVerifiedInference } from "./verified-inference.js";
 
 export type HeaderSource = HeadersInit | Record<string, unknown> | null | undefined;
@@ -117,6 +119,7 @@ export interface TransportRequestInit extends Omit<RequestInit, "body" | "header
   timeout?: number | null;
   _baseUrls?: string[] | null;
   _streaming?: boolean;
+  _wholeAnswer?: boolean;
   _credentialFree?: boolean;
 }
 type BodySettled = (kind: BodySettlement, error?: unknown) => void;
@@ -696,7 +699,7 @@ function operationSignal(callerSignal: AbortSignal | null, timeoutMs: number | n
   const timer = setTimeout(() => {
     operation.timedOut = true;
     controller.abort();
-  }, timeoutMs);
+  }, Math.min(timeoutMs, 2 ** 31 - 1)); // A longer timer (24 days) would end at once.
   return operation;
 }
 
@@ -758,6 +761,7 @@ export async function performRequest(ctx: TransportContext, method: string, path
   const {
     _baseUrls = null,
     _streaming = false,
+    _wholeAnswer = false,
     _credentialFree = false,
     headers = {},
     body,
@@ -948,9 +952,21 @@ export async function performRequest(ctx: TransportContext, method: string, path
       };
       if (operation.signal) fetchInit.signal = operation.signal;
       if (_credentialFree) fetchInit.credentials = "omit";
-      response = isInferenceRequest && ctx.gatewayPolicy
-        ? await (await import("./verified-inference.js")).verifiedInference(url, fetchInit, ctx.gatewayPolicy)
-        : await ctx.fetch(url, fetchInit);
+      if (isInferenceRequest && ctx.gatewayPolicy) {
+        const { verifiedInference } = await import("./verified-inference.js");
+        response = await verifiedInference(url, fetchInit, ctx.gatewayPolicy);
+      } else {
+        if (_wholeAnswer) await loadTools();
+        // Read once: a getter of the program may give another one each time.
+        const { fetch } = ctx;
+        if (_wholeAnswer && (rest as { dispatcher?: unknown }).dispatcher == null) {
+          // With a `timeout` of the caller, the operation's own timer is the limit; 0 is none.
+          const waitMs = timeout === null || Number.isNaN(timeout) ? DEFAULT_ANSWER_TIMEOUT_MS : 0;
+          recorder?.onSilenceLimit(0);
+          waitUpTo(waitMs, fetch, fetchInit, () => { recorder?.onSilenceLimit(waitMs); });
+        }
+        response = await Reflect.apply(fetch, ctx, [url, fetchInit]);
+      }
     } catch (error) {
       // A caller cancellation is terminal and is NOT a fact about the host:
       // recording one would put a false po=/pc=/ph= claim on the wire and burn
@@ -1039,6 +1055,11 @@ export async function requestJson(ctx: TransportContext, method: string, path: s
 }
 
 /** Streaming-open mode: hand back the terminal Response undrained. */
-export async function requestStream(ctx: TransportContext, method: string, path: string, init: TransportRequestInit = {}): Promise<Response> {
-  return performRequest(ctx, method, path, { ...init, _streaming: true });
+export async function requestStream(ctx: TransportContext, method: string, path: string, init: TransportRequestInit | null = {}): Promise<Response> {
+  const own = { ...init };
+  return performRequest(ctx, method, path, {
+    ...own,
+    ...leftBehind(init ?? {}, own, "timeout", "signal"),
+    _streaming: true,
+  });
 }

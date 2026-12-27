@@ -53,6 +53,8 @@ import {
   requestJson,
   requestStream,
 } from "./internal/transport.js";
+import { clientFetch } from "./internal/node-fetch.js";
+import { leftBehind } from "./internal/records.js";
 import { fetchTrustRelease } from "./internal/trust.js";
 
 import type {
@@ -160,10 +162,7 @@ export class TrustedRouter {
       "",
     );
     this.workspaceId = workspaceId;
-    // Call fetchImpl as a plain function, never as a method of this client:
-    // a browser's native fetch throws "Illegal invocation" when its receiver
-    // is not the global object.
-    this.fetch = (input, init) => fetchImpl(input, init);
+    this.fetch = clientFetch(fetchImpl);
     if (gatewayPolicy) this.gatewayPolicy = structuredClone(gatewayPolicy);
     this.defaultHeaders = headers;
     this.maxRetries = Math.max(0, Number.isFinite(maxRetries) ? maxRetries : 0);
@@ -223,6 +222,12 @@ export class TrustedRouter {
   request(method: string, path: string, init?: RequestOptions): Promise<Record<string, unknown>>;
   async request(method: string, path: string, init: TransportRequestInit = {}): Promise<Record<string, unknown>> {
     return requireRecord(await requestJson(this, method, path, init));
+  }
+
+  /** An inference call that is silent until its whole answer is there. */
+  _wholeAnswer(path: string, init: RequestOptions): Promise<Record<string, unknown>> {
+    const answerInit = { ...init, _wholeAnswer: true };
+    return this.request("POST", path, answerInit);
   }
 
   /**
@@ -363,18 +368,19 @@ export class TrustedRouter {
    * `fallbackJudges` so a single squeamish judge can't sink a prompt.
    */
   fusion(options?: FusionRequest): Promise<ChatCompletion>;
-  async fusion({
-    messages,
-    analysisModels = null,
-    model = null, // judge / synthesis model
-    selectionStrategy = null,
-    fallbackJudges = null,
-    fallbackFinalModels = null,
-    maxCompletionTokens = null,
-    maxToolCalls = null,
-    preset = null,
-    ...params
-  }: FusionRequest = EMPTY_FUSIONREQUEST): Promise<ChatCompletion> {
+  async fusion(request: FusionRequest = EMPTY_FUSIONREQUEST): Promise<ChatCompletion> {
+    const {
+      messages,
+      analysisModels = null,
+      model = null, // judge / synthesis model
+      selectionStrategy = null,
+      fallbackJudges = null,
+      fallbackFinalModels = null,
+      maxCompletionTokens = null,
+      maxToolCalls = null,
+      preset = null,
+      ...params
+    } = request;
     return this.chatCompletions({
       model: FUSION_MODEL,
       messages,
@@ -390,6 +396,7 @@ export class TrustedRouter {
           preset,
         }),
       ],
+      ...leftBehind(request, params, "timeout", "signal"),
       ...params,
     });
   }
@@ -457,7 +464,7 @@ export class TrustedRouter {
     signal = null,
     ...params
   }: MessagesRequest) {
-    return this.request("POST", "/messages", {
+    return this._wholeAnswer("/messages", {
       body: { model, messages, max_tokens: maxTokens, ...params },
       apiKey,
       extraHeaders,
@@ -482,7 +489,7 @@ export class TrustedRouter {
     ...params
   }: ResponsesRequest = EMPTY_RESPONSESREQUEST): Promise<ResponseObject> {
     const requestIdempotencyKey = idempotencyKey ?? newIdempotencyKey();
-    return responseObject(await this.request("POST", "/responses", {
+    return responseObject(await this._wholeAnswer("/responses", {
       body: responsesBody({
         model,
         input,
@@ -563,15 +570,17 @@ export class TrustedRouter {
   }
 
   responsesInputTokens(options: ResponsesRequest): Promise<ResponseInputTokens>;
-  async responsesInputTokens({
-    model = AUTO_MODEL,
-    input,
-    instructions = null,
-    workspaceId = null,
-    idempotencyKey = null,
-    signal = null,
-    ...params
-  }: ResponsesRequest = EMPTY_RESPONSESREQUEST): Promise<ResponseInputTokens> {
+  async responsesInputTokens(request: ResponsesRequest = EMPTY_RESPONSESREQUEST): Promise<ResponseInputTokens> {
+    const {
+      model = AUTO_MODEL,
+      input,
+      instructions = null,
+      workspaceId = null,
+      idempotencyKey = null,
+      ...others
+    } = request;
+    const given = { ...leftBehind(request, others, "timeout", "signal"), ...others };
+    const { timeout, signal = null, ...params } = given;
     return responseTokens(await this.request("POST", "/responses/input_tokens", {
       body: responsesBody({
         model,
@@ -583,6 +592,7 @@ export class TrustedRouter {
       workspaceId,
       idempotencyKey: idempotencyKey ?? newIdempotencyKey(),
       signal,
+      ...(timeout == null ? {} : { timeout }),
     }));
   }
 
@@ -657,14 +667,15 @@ export class TrustedRouter {
   // ---- billing + auth -------------------------------------------------
 
   billingCheckout(options: BillingCheckoutRequest): Promise<Record<string, unknown>>;
-  billingCheckout({
-    amount,
-    paymentMethod = null,
-    workspaceId = null,
-    successUrl = null,
-    cancelUrl = null,
-    idempotencyKey = null,
-  }: BillingCheckoutRequest = EMPTY_BILLINGCHECKOUTREQUEST): Promise<Record<string, unknown>> {
+  billingCheckout(request: BillingCheckoutRequest = EMPTY_BILLINGCHECKOUTREQUEST): Promise<Record<string, unknown>> {
+    const {
+      amount,
+      paymentMethod = null,
+      workspaceId = null,
+      successUrl = null,
+      cancelUrl = null,
+      idempotencyKey = null,
+    } = request;
     const body: Record<string, unknown> = { amount };
     if (paymentMethod !== null) body.payment_method = paymentMethod;
     if (workspaceId !== null) body.workspace_id = workspaceId;
@@ -674,14 +685,17 @@ export class TrustedRouter {
       body,
       idempotencyKey,
       workspaceId,
+      ...leftBehind(request, {}, "timeout", "signal"),
     });
   }
 
   stablecoinCheckout(req: Omit<BillingCheckoutRequest, "paymentMethod">): Promise<Record<string, unknown>>;
-  stablecoinCheckout({ amount, ...params }: Omit<BillingCheckoutRequest, "paymentMethod"> = EMPTY_OMITBILLINGCHECKOUTREQUESTPAYMENTMETHOD) {
+  stablecoinCheckout(request: Omit<BillingCheckoutRequest, "paymentMethod"> = EMPTY_OMITBILLINGCHECKOUTREQUESTPAYMENTMETHOD) {
+    const { amount, ...params } = request;
     return this.billingCheckout({
       amount,
       paymentMethod: "stablecoin",
+      ...leftBehind(request, params, "timeout", "signal"),
       ...params,
     });
   }

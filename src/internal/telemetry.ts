@@ -609,6 +609,7 @@ export class RequestRecorder {
   declare providerPinned: boolean;
   declare model: string | null;
   declare configuredTimeoutMs: number | null;
+  declare _silenceLimitMs: number | null;
   declare attempts: Attempt[];
   declare failoverUsed: boolean;
   declare ttftMs: number | null;
@@ -651,6 +652,7 @@ export class RequestRecorder {
       Number.isFinite(configured) && configured > 0
         ? Math.min(MAX_DURATION_MS, Math.max(1, Math.trunc(configured)))
         : null;
+    this._silenceLimitMs = null;
     this._now = typeof now === "function" ? now : () => performance.now();
     this.attempts = [];
     this._attemptPhases = [];
@@ -1026,14 +1028,20 @@ export class RequestRecorder {
     }
   }
 
+  /** The SDK let the transport wait this long for the first byte, and for each one after it (0: not the SDK's limit). */
+  onSilenceLimit(waitMs: number) {
+    this._silenceLimitMs = waitMs > 0 ? waitMs : null;
+  }
+
   /** The SDK timeout (ms) that governed a phase, or null (py _configured_timeout_ms). */
   _configuredTimeoutMs(phase: TelemetryTimeoutPhase) {
-    // The JS `timeout` option is a TOTAL deadline; the SDK configures no
-    // connect / first-byte / idle timeout of its own (undici's defaults are
-    // the transport's, not the SDK's), so only the `total` phase has a
-    // configured value. Reporting null for the others keeps
-    // timeout_floor_met false — conservative, never blaming a host.
-    return phase === "total" ? this.configuredTimeoutMs : null;
+    // The JS `timeout` option is a TOTAL deadline. The SDK configures a
+    // first-byte / idle timeout only where it waits for a whole answer
+    // (onSilenceLimit); all others are undici's defaults, so the transport's,
+    // not the SDK's. Reporting null for them keeps timeout_floor_met
+    // false — conservative, never blaming a host.
+    if (phase === "total") return this.configuredTimeoutMs;
+    return phase === "first_byte" || phase === "idle" ? this._silenceLimitMs : null;
   }
 
   _attemptRecord(attempt: Attempt) {

@@ -12,7 +12,7 @@ import type { ModelListOptions, ProviderPreferencesOptions } from "../index.js";
 // test/parity-contract.test.js pins this constant to it so they cannot drift
 // again (a runtime read of package.json would drag Node built-ins into the
 // browser-safe root import, so the test is the enforcement point).
-export const VERSION = "0.14.3";
+export const VERSION = "0.14.4";
 export const DEFAULT_API_BASE_URL = "https://api.trustedrouter.com/v1";
 export const DEFAULT_CONTROL_BASE_URL = "https://trustedrouter.com/v1";
 export const DEFAULT_TRUST_RELEASE_URL =
@@ -20,6 +20,10 @@ export const DEFAULT_TRUST_RELEASE_URL =
 export const DEFAULT_STATUS_URL =
   "https://status.trustedrouter.com/status.json";
 export const DEFAULT_REGION_PROBE_TIMEOUT_MS = 1500;
+// How long `messages` and `responses` wait on Node without a `timeout`. They are
+// not streamed, so nothing arrives before the whole answer, and the gateway allows
+// an answer an hour. Node's own fetch would stop after five minutes.
+export const DEFAULT_ANSWER_TIMEOUT_MS = 3_600_000;
 export const REGION_BASE_URLS = Object.freeze([
   "https://api-us-central1.quillrouter.com/v1",
   "https://api-us-east4.quillrouter.com/v1",
