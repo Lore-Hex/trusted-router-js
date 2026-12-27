@@ -1055,7 +1055,8 @@ export async function requestJson(ctx: TransportContext, method: string, path: s
 }
 
 /** Streaming-open mode: hand back the terminal Response undrained. */
-export async function requestStream(ctx: TransportContext, method: string, path: string, init: TransportRequestInit = {}): Promise<Response> {
-  const { timeout = null, signal = null } = init; // They may not be its own properties.
-  return performRequest(ctx, method, path, { ...init, timeout, signal, _streaming: true });
+export async function requestStream(ctx: TransportContext, method: string, path: string, init: TransportRequestInit | null = {}): Promise<Response> {
+  // Not only its own properties, and each is read once.
+  const { timeout = null, signal = null, ...rest } = init ?? {};
+  return performRequest(ctx, method, path, { ...rest, timeout, signal, _streaming: true });
 }

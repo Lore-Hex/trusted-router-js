@@ -4,11 +4,12 @@
 
 - On Node, `messages()` and `responses()` wait up to an hour for their answer, in each attempt. They gave up after
   five minutes, the limit of Node's own `fetch`, though the gateway allows an answer an hour, and nothing of it
-  arrives before it is complete. A longer `timeout` that you give these two now counts too, and `timeout: 0` is no limit; Node's
-  five minutes ended the call before. This holds for Node's own `fetch` with its own connections: a `fetch` or a
-  global dispatcher of undici that you put in their place keeps its limits, and so does every other runtime (see
-  "Per-call extras" in the README). `chatCompletions()` and `fusion()` read a stream, so a long answer never needed
-  more there. The new `DEFAULT_ANSWER_TIMEOUT_MS` is the hour.
+  arrives before it is complete. A longer `timeout` that you give these two now counts too, and `timeout: 0` is no
+  limit; Node's five minutes ended the call before. This holds for Node's own `fetch` over an ordinary `Agent` or
+  `EnvHttpProxyAgent` of undici, Node's or one that you made without limits or other options for its connections.
+  Another `fetch`, any other dispatcher and other runtimes keep their limits (see "Per-call extras" in the README).
+  So do all other calls: `chatCompletions()` and `fusion()` read a stream, so a long answer never needed more there.
+  The new `DEFAULT_ANSWER_TIMEOUT_MS` is the hour.
 - `responsesInputTokens()`, `billingCheckout()` and `stablecoinCheckout()` obey their `timeout`, and the two
   checkouts their `signal`. They ignored them.
 - `rawRequest()`, `fusion()` and `stablecoinCheckout()` take a `timeout` and a `signal` that an object of a class

@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
+import { createRequire } from "node:module";
 import { setImmediate as turn } from "node:timers/promises";
 import { promisify } from "node:util";
 import { runInNewContext } from "node:vm";
@@ -353,8 +354,16 @@ for (const [name, call] of Object.entries(ANSWERS)) {
     }
   });
 
-  test(`${name} goes to the dispatcher that is there when it sends`, async () => {
-    // The program changes it, sooner or later after the call.
+  test(`${name} goes to the dispatcher that is there when it sends`, async (t) => {
+    // An agent is compared with a new one of its class. Who asks for that class?
+    const before = Object.getOwnPropertyDescriptor(Agent.prototype, "constructor");
+    const asks = [];
+    Object.defineProperty(Agent.prototype, "constructor", {
+      configurable: true,
+      get() { asks.push(new Error("here").stack); return Agent; },
+    });
+    t.after(() => { Object.defineProperty(Agent.prototype, "constructor", before); });
+    // The program changes the dispatcher, sooner or later after the call.
     for (let later = 0; later < 30; later += 1) {
       for (const [fresh, limits] of [[new Agent(), [HOUR, HOUR]], [new Agent({ bodyTimeout: 100 }), NONE]]) {
         const old = new Agent();
@@ -368,6 +377,26 @@ for (const [name, call] of Object.entries(ANSWERS)) {
         assert.deepEqual(waits(seen), [seen[0].by === old ? [HOUR, HOUR] : limits]);
         assert.ok([old, fresh].includes(seen[0].by));
         if (later === 0) assert.equal(seen[0].by, fresh);
+        // Node's fetch does, while it runs. So nothing comes between that look and its start.
+        const [ask, ...more] = asks.splice(0);
+        assert.match(ask, /node:internal\/deps\/undici/);
+        assert.deepEqual(more, []);
+      }
+    }
+  });
+
+  test(`${name} leaves an agent alone that another one's pools were put into`, async () => {
+    // A MockAgent does that with the agent that it is given. How, differs between undicis.
+    const pools = { Pool: class Pool {}, MockPool: class MockPool {} };
+    for (const [kind, limits] of [["Pool", [HOUR, HOUR]], ["MockPool", NONE]]) {
+      const pool = new pools[kind]();
+      for (const held of [pool, new WeakRef(pool), { count: 0, dispatcher: pool }, { deref() {} }]) {
+        const agent = new Agent();
+        const clients = Object.getOwnPropertySymbols(agent).find((one) => one.description === "clients");
+        agent[clients].set("http://another.test", held);
+        const seen = await asked(() => call(client()), { [PLACE]: agent });
+        // The last one held a pool that is no more.
+        assert.deepEqual(waits(seen), ["deref" in held && !held.deref() ? [HOUR, HOUR] : limits]);
       }
     }
   });
@@ -638,10 +667,10 @@ for (const [name, call] of Object.entries({ ...ANSWERS, responsesInputTokens: OT
         const answer = call(client(), { timeout }).finally(() => { ended = true; });
         answer.catch(() => {});
         while (sent.length === 0) await turn();
-        pass(24 * 24 * HOUR);
+        pass(2_147_483_646); // The README names one more.
         await turn();
         before = ended;
-        pass(24 * HOUR);
+        pass(1);
         return answer;
       }, {}, () => true);
       assert.equal(before, false);
@@ -664,6 +693,32 @@ for (const checkout of ["billingCheckout", "stablecoinCheckout"]) {
     assert.equal(ended, reason);
   });
 }
+
+test("rawRequest reads each option once, and needs none", async () => {
+  const sdk = client({ fetchImpl: async (url, { signal }) => { signal?.throwIfAborted(); return new Response("{}"); } });
+  const reads = [];
+  let active;
+  const options = {
+    get timeout() { reads.push("timeout"); return 1000; },
+    // Each request ends the one before.
+    get signal() { reads.push("signal"); active?.abort(); active = new AbortController(); return active.signal; },
+  };
+  assert.equal((await sdk.rawRequest("GET", "/models", options)).status, 200);
+  assert.deepEqual(reads.sort(), ["signal", "timeout"]);
+  assert.equal((await sdk.rawRequest("GET", "/models", null)).status, 200);
+});
+
+test("what it takes to look at fetch is loaded once", async (t) => {
+  const { loadTools } = await import("../dist/internal/node-fetch.js?another");
+  const own = Object.getOwnPropertyDescriptor(process, "getBuiltinModule");
+  t.after(() => { if (own) Object.defineProperty(process, "getBuiltinModule", own); else delete process.getBuiltinModule; });
+  const loaded = [];
+  const require = createRequire(import.meta.url);
+  process.getBuiltinModule = (name) => { loaded.push(name); return require(name); };
+  await Promise.all(Array.from({ length: 12 }, loadTools));
+  await loadTools();
+  assert.deepEqual(loaded, ["node:vm", "node:util"]);
+});
 
 test("stablecoinCheckout sends what a request of another kind says", async () => {
   // As before: the type has no paymentMethod, but a value can have one.

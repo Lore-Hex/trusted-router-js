@@ -29,19 +29,26 @@ interface Tools {
   isProxy(value: unknown): boolean;
 }
 let tools: Tools | undefined;
+let loading: Promise<void> | undefined;
+
+/** Loads what `waitUpTo` needs, on Node, once for all calls. */
+export function loadTools(): Promise<void> {
+  loading ??= load();
+  return loading;
+}
 
 /**
- * Loads what `waitUpTo` needs, on Node. There are packages (Sentry's is one) that change
- * `Function.prototype.toString` so that what they wrapped still looks as before. So this
- * takes the one of a new realm, where nobody has been.
+ * There are packages (Sentry's is one) that change `Function.prototype.toString` so
+ * that what they wrapped still looks as before. So this takes the one of a new realm,
+ * where nobody has been.
  */
-export async function loadTools(): Promise<void> {
+async function load(): Promise<void> {
   try {
-    if (tools || !process.versions.undici) return;
+    if (!process.versions.undici) return;
     // The names are not literals there, so that a bundler for browsers does not look for them.
-    const load = async (name: string): Promise<unknown> => process.getBuiltinModule?.(name) ?? await import(name);
-    const { runInNewContext } = await load("node:vm") as typeof import("node:vm");
-    const { types } = await load("node:util") as typeof import("node:util");
+    const node = async (name: string): Promise<unknown> => process.getBuiltinModule?.(name) ?? await import(name);
+    const { runInNewContext } = await node("node:vm") as typeof import("node:vm");
+    const { types } = await node("node:util") as typeof import("node:util");
     const toString: unknown = runInNewContext("Function.prototype.toString");
     tools = { textOf: (value) => (toString as () => string).call(value), isProxy: types.isProxy };
   } catch {
@@ -76,6 +83,20 @@ function sendsAsUndici(dispatcher: Dispatcher): boolean {
 }
 
 /**
+ * Whether each pool of connections that an agent holds is one that it made itself. A
+ * `MockAgent` puts its own, with their own limits, into the agent that it was given.
+ */
+function holdsItsOwnPools(agent: Dispatcher): boolean {
+  // The pool, a WeakRef to it, or a record with it: that differs between undicis.
+  const pools = kept(agent, "clients") as Map<unknown, { deref?(): object | undefined; dispatcher?: object }>;
+  return [...pools.values()].every((one) => {
+    const pool = one.deref ? one.deref() : one.dispatcher ?? one;
+    const kind: unknown = pool && Object.getPrototypeOf(pool);
+    return !kind || kind.constructor.name === "Pool";
+  });
+}
+
+/**
  * Whether undici made this dispatcher without an option for its connections, and
  * nothing is around it. Another agent, made now by the same class, is the measure.
  */
@@ -98,7 +119,8 @@ function isPlain(dispatcher: Dispatcher): boolean {
   const around = ({ interceptors = [] }: Dispatcher) => interceptors.map(tools!.textOf).join();
   return kept(dispatcher, "factory") === kept(measure, "factory")
     && options.every(([name, value]) => value === usual.get(name))
-    && around(dispatcher) === around(measure);
+    && around(dispatcher) === around(measure)
+    && holdsItsOwnPools(dispatcher);
 }
 
 /** The dispatcher that Node's own fetch uses, where undici could put it there. */
