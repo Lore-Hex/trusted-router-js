@@ -429,6 +429,12 @@ Every chat method (and `request()` for ad-hoc paths) accepts:
 | `idempotencyKey` | Supplies the replay key; typed mutations auto-mint one when omitted, while generic `request()` does not |
 | `timeout` | Per-call timeout in milliseconds (uses `AbortController`) |
 
+Without a `timeout`, the limits of your runtime's `fetch` hold: on Node, five minutes without a byte.
+`messages()` and `responses()` are not streamed: nothing arrives before the answer is complete, and the gateway
+allows an answer an hour. So on Node they may wait an hour, or as long as the `timeout` that you give.
+`chatCompletions()` reads a stream for you, and a long answer needs nothing more there. A `fetchImpl` of your
+own, and other runtimes, keep their limits.
+
 ```js
 await client.billingCheckout({
   amount: 25,

@@ -98,6 +98,8 @@ export class TrustedRouter {
   declare controlBaseUrl: string;
   declare workspaceId: string | null;
   declare fetch: TrustedRouterFetch;
+  /** Whether `fetch` is the runtime's own, not one that the caller gave. */
+  declare readonly usesRuntimeFetch: boolean;
   declare defaultHeaders: Record<string, string>;
   declare maxRetries: number;
   declare regionalFailover: boolean;
@@ -164,6 +166,7 @@ export class TrustedRouter {
     // a browser's native fetch throws "Illegal invocation" when its receiver
     // is not the global object.
     this.fetch = (input, init) => fetchImpl(input, init);
+    this.usesRuntimeFetch = fetchImpl === globalThis.fetch;
     if (gatewayPolicy) this.gatewayPolicy = structuredClone(gatewayPolicy);
     this.defaultHeaders = headers;
     this.maxRetries = Math.max(0, Number.isFinite(maxRetries) ? maxRetries : 0);
@@ -223,6 +226,12 @@ export class TrustedRouter {
   request(method: string, path: string, init?: RequestOptions): Promise<Record<string, unknown>>;
   async request(method: string, path: string, init: TransportRequestInit = {}): Promise<Record<string, unknown>> {
     return requireRecord(await requestJson(this, method, path, init));
+  }
+
+  /** An inference call that is silent until its whole answer is there. */
+  _wholeAnswer(path: string, init: RequestOptions): Promise<Record<string, unknown>> {
+    const answerInit = { ...init, _wholeAnswer: true };
+    return this.request("POST", path, answerInit);
   }
 
   /**
@@ -457,7 +466,7 @@ export class TrustedRouter {
     signal = null,
     ...params
   }: MessagesRequest) {
-    return this.request("POST", "/messages", {
+    return this._wholeAnswer("/messages", {
       body: { model, messages, max_tokens: maxTokens, ...params },
       apiKey,
       extraHeaders,
@@ -482,7 +491,7 @@ export class TrustedRouter {
     ...params
   }: ResponsesRequest = EMPTY_RESPONSESREQUEST): Promise<ResponseObject> {
     const requestIdempotencyKey = idempotencyKey ?? newIdempotencyKey();
-    return responseObject(await this.request("POST", "/responses", {
+    return responseObject(await this._wholeAnswer("/responses", {
       body: responsesBody({
         model,
         input,

@@ -1,7 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.14.4
 
+- On Node, `messages()` and `responses()` wait up to an hour for their answer. They gave up after five minutes,
+  the limit of Node's own `fetch`, though the gateway allows an answer an hour, and nothing of it arrives before
+  it is complete. A longer `timeout` that you give these two now counts too; Node's five minutes ended the call
+  before it. A `fetchImpl` of your own keeps its limits, and so does every other runtime. `chatCompletions()`
+  and `fusion()` read a stream, so a long answer never needed more there. The new `DEFAULT_ANSWER_TIMEOUT_MS`
+  is the hour.
 - TypeScript now reports `minPrivacy`, `maxPrice`, `allowFallbacks`, `requireParameters` and `dataCollection` in
   a simple `provider` object for `embeddings()`, and a `ProviderPreferencesOptions` that is given there directly.
   The API refuses requests with these names, though the type allowed them. Give

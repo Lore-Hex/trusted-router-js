@@ -70,6 +70,7 @@ import { isRecord, ownProperty, errorText } from "./records.js";
 import { InternalError, jsonOrThrow } from "./errors.js";
 import {
   ALIAS_API_BASE_URLS,
+  DEFAULT_ANSWER_TIMEOUT_MS,
   DEFAULT_API_BASE_URL,
   REGION_BASE_URLS,
   VERSION,
@@ -98,6 +99,7 @@ interface HeaderOptions {
 export interface TransportContext {
   gatewayPolicy?: import("../attestation.js").AttestationPolicy;
   fetch: typeof globalThis.fetch;
+  usesRuntimeFetch?: boolean;
   defaultHeaders: HeadersInit;
   apiKey: string | null;
   workspaceId: string | null;
@@ -117,6 +119,7 @@ export interface TransportRequestInit extends Omit<RequestInit, "body" | "header
   timeout?: number | null;
   _baseUrls?: string[] | null;
   _streaming?: boolean;
+  _wholeAnswer?: boolean;
   _credentialFree?: boolean;
 }
 type BodySettled = (kind: BodySettlement, error?: unknown) => void;
@@ -737,6 +740,28 @@ function telemetrySink(ctx: TransportContext) {
 // ---- L3: transport engine ---------------------------------------------
 
 /**
+ * Node's own fetch gives up after five minutes without a word of the response,
+ * and takes no option against it but a dispatcher. This one sends with the
+ * dispatcher that fetch would have used, a proxy that the program set included,
+ * and changes only how long it waits (0 is without limit). A runtime that has
+ * no such dispatcher gets no option and keeps its own limits.
+ */
+function patientDispatcher(waitMs: number): object | null {
+  const undici = typeof process === "undefined" ? undefined : process.versions?.undici;
+  // The dispatcher API changed with undici 8, and with it the place it is kept in.
+  const slot = Symbol.for(`undici.globalDispatcher.${Number.parseInt(undici ?? "", 10) >= 8 ? 2 : 1}`);
+  const own: unknown = Reflect.get(globalThis, slot);
+  if (undici === undefined || !isRecord(own) || typeof own.dispatch !== "function") return null;
+  const { dispatch } = own;
+  return {
+    dispatcher: {
+      dispatch: (options: object, handler: unknown): unknown =>
+        Reflect.apply(dispatch, own, [{ ...options, headersTimeout: waitMs, bodyTimeout: waitMs }, handler]),
+    },
+  };
+}
+
+/**
  * THE single retry/failover loop for every request mode — buffered JSON and
  * streaming-open alike. Returns the terminal Response UNDRAINED so streaming
  * consumers can read the body directly; buffered callers go through
@@ -758,6 +783,7 @@ export async function performRequest(ctx: TransportContext, method: string, path
   const {
     _baseUrls = null,
     _streaming = false,
+    _wholeAnswer = false,
     _credentialFree = false,
     headers = {},
     body,
@@ -948,6 +974,10 @@ export async function performRequest(ctx: TransportContext, method: string, path
       };
       if (operation.signal) fetchInit.signal = operation.signal;
       if (_credentialFree) fetchInit.credentials = "omit";
+      if (_wholeAnswer && ctx.usesRuntimeFetch) {
+        // With a `timeout` of the caller, the operation's own timer is the limit.
+        Object.assign(fetchInit, patientDispatcher(timeout ? 0 : DEFAULT_ANSWER_TIMEOUT_MS));
+      }
       response = isInferenceRequest && ctx.gatewayPolicy
         ? await (await import("./verified-inference.js")).verifiedInference(url, fetchInit, ctx.gatewayPolicy)
         : await ctx.fetch(url, fetchInit);
