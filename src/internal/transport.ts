@@ -752,11 +752,14 @@ const NODES_FETCH = new RegExp(
  * the client: a browser's native fetch throws "Illegal invocation" when its
  * receiver is not the global object. Node's own is known by its source text; one
  * that the program wrapped around it, or put in its place, may choose its own
- * dispatcher and is left alone.
+ * dispatcher and is left alone. So is the one of another realm (of the program
+ * around a `vm` context, say), whose dispatcher cannot be seen from here.
  */
 export function clientFetch(fetchImpl: typeof fetch): typeof fetch {
   const call: typeof fetch = (input, init) => fetchImpl(input, init);
-  if (NODES_FETCH.test(Function.prototype.toString.call(fetchImpl))) nodesFetches.add(call);
+  if (fetchImpl instanceof Function && NODES_FETCH.test(Function.prototype.toString.call(fetchImpl))) {
+    nodesFetches.add(call);
+  }
   return call;
 }
 
@@ -783,7 +786,9 @@ function isPlain(dispatcher: object): boolean {
   if ((parent as { name?: unknown }).name !== "DispatcherBase") return false;
   if ((dispatcher as Dispatcher).dispatch !== dispatch) return false;
   // Node's own with NODE_USE_ENV_PROXY. It gives its options to each of its agents.
-  if (Kind.name === "EnvHttpProxyAgent") return isPlain(kept(dispatcher, "no proxy agent") as object);
+  if (Kind.name === "EnvHttpProxyAgent") {
+    return !(dispatcher as Dispatcher).interceptors && isPlain(kept(dispatcher, "no proxy agent") as object);
+  }
   if (Kind.name !== "Agent") return false;
   const measure = new Kind() as Dispatcher;
   const options = Object.entries(kept(dispatcher, "options") as object);
@@ -1036,7 +1041,8 @@ export async function performRequest(ctx: TransportContext, method: string, path
       if (_wholeAnswer) {
         // With a `timeout` of the caller, the operation's own timer is the limit; 0 is none.
         const waitMs = timeout === null || Number.isNaN(timeout) ? DEFAULT_ANSWER_TIMEOUT_MS : 0;
-        const ours = !ctx.gatewayPolicy && nodesFetches.has(ctx.fetch) && !("dispatcher" in rest);
+        const ours = !ctx.gatewayPolicy && nodesFetches.has(ctx.fetch)
+          && (rest as { dispatcher?: unknown }).dispatcher == null;
         const patient = ours ? patience(waitMs) : null;
         Object.assign(fetchInit, patient);
         recorder?.onSilenceLimit(patient === null ? 0 : waitMs);

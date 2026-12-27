@@ -3,6 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { setImmediate as turn } from "node:timers/promises";
+import { runInNewContext } from "node:vm";
 
 import { DEFAULT_ANSWER_TIMEOUT_MS, TrustedRouter } from "../dist/index.js";
 
@@ -204,22 +205,61 @@ for (const [name, call] of Object.entries(ANSWERS)) {
   });
 
   test(`${name} leaves an agent alone that something was put around later`, async () => {
-    const agent = new Agent();
-    // Up to undici 6, a list that the program may change.
-    if (!Array.isArray(agent.interceptors)) agent.interceptors = [];
-    agent.interceptors.push((dispatch) => (options, handler) => dispatch({ headersTimeout: 20, ...options }, handler));
-    assert.deepEqual(waits(await asked(() => call(client()), { [PLACE]: agent })), [NONE]);
+    class EnvHttpProxyAgent extends DispatcherBase {}
+    const forProxies = Object.assign(new EnvHttpProxyAgent(), { [Symbol("no proxy agent")]: new Agent() });
+    for (const agent of [new Agent(), forProxies]) {
+      // Up to undici 6, a list that the program may change.
+      if (!Array.isArray(agent.interceptors)) agent.interceptors = [];
+      agent.interceptors.push((dispatch) => (options, handler) => dispatch({ headersTimeout: 20, ...options }, handler));
+      assert.deepEqual(waits(await asked(() => call(client()), { [PLACE]: agent })), [NONE]);
+    }
   });
 
   test(`${name} takes the dispatcher that a program's own class adds`, async () => {
     const proxy = new Agent({ connections: 1 });
-    class Proxied extends TrustedRouter {
-      request(method, path, init = {}) { return super.request(method, path, { ...init, dispatcher: proxy }); }
+    for (const [dispatcher, by, wait] of [[proxy, proxy, NONE], [undefined, own, [HOUR, HOUR]], [null, own, [HOUR, HOUR]]]) {
+      class Proxied extends TrustedRouter {
+        request(method, path, init = {}) { return super.request(method, path, { ...init, dispatcher }); }
+      }
+      const sdk = new Proxied({ apiKey: "k", baseUrl: "http://gateway.test/v1", maxRetries: 0 });
+      const seen = await asked(() => call(sdk));
+      assert.deepEqual(waits(seen), [wait]);
+      assert.equal(seen[0].by, by);
     }
-    const sdk = new Proxied({ apiKey: "k", baseUrl: "http://gateway.test/v1", maxRetries: 0 });
-    const seen = await asked(() => call(sdk));
+  });
+
+  test(`${name} leaves the fetch of another realm alone`, async () => {
+    // It has the text of Node's own, but a dispatcher that is not the one here.
+    const undici = () => globalThis; // What the text asks for differs from version to version.
+    const names = { fetchImpl: globalThis.fetch, lazyUndici: undici, require: undici };
+    const theirs = runInNewContext(`(${globalThis.fetch})`, names);
+    assert.equal(String(theirs), String(globalThis.fetch));
+    const seen = await asked(() => call(client({ fetchImpl: theirs })));
     assert.deepEqual(waits(seen), [NONE]);
-    assert.equal(seen[0].by, proxy);
+  });
+
+  test(`${name} has one timeout for all its attempts`, async (t) => {
+    const pass = clock(t);
+    let ended = false;
+    let passed = 0;
+    const seen = await asked(async () => {
+      const answer = call(client({ maxRetries: 2 }), { timeout: 10_000 }).finally(() => { ended = true; });
+      answer.catch(() => {});
+      while (!ended && passed < 60_000) {
+        await turn();
+        if (ended) break;
+        pass(100);
+        passed += 100;
+      }
+      return answer;
+    }, {}, (sent) => {
+      if (sent.length > 1) return true; // The second attempt hears nothing.
+      pass(6_000);
+      passed += 6_000;
+      throw new Error("nothing is sent");
+    });
+    assert.deepEqual(waits(seen), [[0, 0], [0, 0]]);
+    assert.equal(passed, 10_000);
   });
 
   test(`${name} works where nothing tells of Node`, async () => {
