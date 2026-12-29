@@ -993,3 +993,5 @@ npm test             # node --test
 ```
 
 CI runs lint + tests on every push to main and PR.
+
+If this SDK helped, please [star TrustedRouter on GitHub](https://github.com/Lore-Hex/quill-router).
